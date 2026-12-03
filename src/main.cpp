@@ -6,8 +6,14 @@
 #include <algorithm> 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
+
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "cluster.h"
 #include "renderer.h"
@@ -453,6 +459,30 @@ static int run_display(ClusterContext& cluster) {
         renderer.uploadTokens(rgba);
         renderer.uploadEdges(edges);
         renderer.setRevealSeconds(2.0f);
+
+        pid_t gpt2_pid = -1;
+        if (cluster.role == Role::Display && cluster.rank == 0 &&
+            std::getenv("VIZ_NO_GPT2") == nullptr) {
+            gpt2_pid = fork();
+            if (gpt2_pid == 0) {
+                if (chdir("neurons/ggml") != 0) {
+                    std::cerr << "gpt2 child: cannot chdir to neurons/ggml\n";
+                    _exit(127);
+                }
+                execl("./build/bin/gpt-2-backend", "gpt-2-backend",
+                      "-m", "build/models/gpt-2-117M/ggml-model.bin",
+                      "-i", "-n", "100", "-b", "32",
+                      (char*)nullptr);
+                std::cerr << "gpt2 child: execl failed\n";
+                _exit(127);
+            } else if (gpt2_pid > 0) {
+                std::cout << "Spawned gpt-2-backend pid " << gpt2_pid
+                          << "; type a prompt in this terminal\n";
+            } else {
+                std::cerr << "Failed to fork gpt-2-backend\n";
+            }
+        }
+
         //auto now = std::chrono::steady_clock::now().time_since_epoch();
         //float t = std::chrono::duration<float>(now).count();
         const float start_time = (float)glfwGetTime();
@@ -492,6 +522,14 @@ static int run_display(ClusterContext& cluster) {
             renderer.setCamera(t, (float)tile.global_width / (float)tile.global_height);
             renderer.renderScene(tile, t - reveal_start);
             wm.swapBuffers();
+        }
+
+        if (gpt2_pid > 0) {
+            int status = 0;
+            if (waitpid(gpt2_pid, &status, WNOHANG) == 0) {
+                kill(gpt2_pid, SIGTERM);
+                waitpid(gpt2_pid, &status, 0);
+            }
         }
 
         renderer.shutdown(); 
