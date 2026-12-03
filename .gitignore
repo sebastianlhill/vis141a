@@ -5,3 +5,9 @@
 *.so 
 *.dll
 *.d
+
+/neurons/ggml/build/
+/resid_l8.bin 
+/neurons/logits.bin
+
+/neurons/ggml/*.bin

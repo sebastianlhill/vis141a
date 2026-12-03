@@ -100,3 +100,11 @@ void ClusterContext::broadcast_int(int& v, int root) const {
   (void)root;
 #endif 
 }
+
+void ClusterContext::broadcast_bytes(void* data, int bytes, int root) const {
+#ifdef USE_MPI
+  MPI_Bcast(data, bytes, MPI_BYTE, root, display_comm);
+#else
+  (void)data; (void)bytes; (void)root;
+#endif
+}

@@ -257,6 +257,132 @@ static bool pca3_projection(const std::vector<float>& X, int n, int d, Pca3Resul
     return true;
 }
 
+static void put_bytes(std::vector<uint8_t>& out, const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    out.insert(out.end(), p, p + n);
+}
+static void put_i32(std::vector<uint8_t>& out, int32_t v) { put_bytes(out, &v, sizeof(v)); }
+static void put_i64(std::vector<uint8_t>& out, int64_t v) { put_bytes(out, &v, sizeof(v)); }
+
+struct PacketReader {
+    const uint8_t* p;
+    const uint8_t* end;
+    bool ok = true;
+
+    template <typename T>
+    T get() {
+        T v{};
+        if (!ok || p + sizeof(T) > end) { ok = false; return v; }
+        std::memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        return v;
+    }
+
+    bool read(void* dst, size_t n) {
+        if (!ok || p + n > end) { ok = false; return false; }
+        std::memcpy(dst, p, n);
+        p += n;
+        return true;
+    }
+};
+
+// Packet: reset, kind, layer, n_embd, n_vocab, count, then frames.
+static std::vector<uint8_t> make_frame_packet(const VizFrame& viz,
+                                              size_t from,
+                                              bool reset) {
+    std::vector<uint8_t> out;
+    if (viz.n_embd <= 0) return out;
+    if (from > viz.frames.size()) from = 0;
+
+    const int32_t count = (int32_t)(viz.frames.size() - from);
+    put_i32(out, reset ? 1 : 0);
+    put_i32(out, viz.kind);
+    put_i32(out, viz.layer);
+    put_i32(out, viz.n_embd);
+    put_i32(out, viz.n_vocab);
+    put_i32(out, count);
+
+    for (size_t i = from; i < viz.frames.size(); ++i) {
+        const TokenFrame& fr = viz.frames[i];
+        put_i64(out, fr.seq);
+        put_i64(out, fr.n_past);
+        put_i32(out, (int32_t)fr.ids.size());
+        put_i32(out, 0);
+        put_bytes(out, fr.ids.data(), fr.ids.size() * sizeof(int32_t));
+        put_bytes(out, fr.vecs.data(), fr.vecs.size() * sizeof(float));
+    }
+    return out;
+}
+
+static int apply_frame_packet(const std::vector<uint8_t>& data,
+                              VizFrame& viz, bool& reset) {
+    reset = false;
+    if (data.empty()) return 0;
+
+    PacketReader r{ data.data(), data.data() + data.size() };
+    const int32_t do_reset = r.get<int32_t>();
+    const int32_t kind     = r.get<int32_t>();
+    const int32_t layer    = r.get<int32_t>();
+    const int32_t n_embd   = r.get<int32_t>();
+    const int32_t n_vocab  = r.get<int32_t>();
+    const int32_t count    = r.get<int32_t>();
+    if (!r.ok || n_embd <= 0 || count < 0 || count > (1 << 20)) return 0;
+
+    if (do_reset) {
+        viz.frames.clear();
+        reset = true;
+    }
+    viz.kind = kind;
+    viz.layer = layer;
+    viz.n_embd = n_embd;
+    viz.n_vocab = n_vocab;
+
+    int added = 0;
+    for (int i = 0; i < count; ++i) {
+        TokenFrame fr;
+        fr.seq    = r.get<int64_t>();
+        fr.n_past = r.get<int64_t>();
+        const int32_t n_tokens = r.get<int32_t>();
+        (void)r.get<int32_t>();
+        if (!r.ok || n_tokens <= 0 || n_tokens > (1 << 24)) break;
+
+        fr.ids.resize((size_t)n_tokens);
+        fr.vecs.resize((size_t)n_tokens * (size_t)n_embd);
+        if (!r.read(fr.ids.data(), fr.ids.size() * sizeof(int32_t))) break;
+        if (!r.read(fr.vecs.data(), fr.vecs.size() * sizeof(float))) break;
+
+        if (fr.n_past == 0 && !viz.frames.empty()) {
+            viz.frames.clear();
+            reset = true;
+            added = 0;
+        }
+        viz.frames.push_back(std::move(fr));
+        ++added;
+    }
+    return added;
+}
+
+static std::vector<uint8_t> broadcast_frame_packet(ClusterContext& cluster,
+                                                    const std::vector<uint8_t>& root_packet) {
+#ifdef USE_MPI
+    int32_t size = (int32_t)root_packet.size();
+    cluster.broadcast_bytes(&size, sizeof(size), 0);
+    if (size < 0 || size > (1 << 26)) return {};
+
+    std::vector<uint8_t> packet((size_t)size);
+    if (size > 0) {
+        if (cluster.display_rank == 0) {
+            std::memcpy(packet.data(), root_packet.data(), (size_t)size);
+        }
+        cluster.broadcast_bytes(packet.data(), size, 0);
+    }
+    return packet;
+#else
+    (void)cluster;
+    return root_packet;
+#endif
+}
+
 struct SceneBasis {
     std::vector<float> mean;
     std::vector<float> basis;   // 3 * n_dim
@@ -406,22 +532,27 @@ static int run_display(ClusterContext& cluster) {
               << " global=" << tile.global_width << "x" << tile.global_height << '\n';
        
 
+        const bool display_root = (cluster.display_rank == 0);
+
         NeuronStream stream;
-        stream.open("resid_l8.bin");
+        if (display_root) stream.open("resid_l8.bin");
 
         VizFrame viz;
         bool stream_reset = false;
-        stream.poll(viz, stream_reset);
+        if (display_root) stream.poll(viz, stream_reset);
 
-        if (stream.header_ready) {
+        if (display_root && stream.header_ready) {
             std::cout << "Streaming " << (viz.kind == 1 ? "tok_embd" : "residual")
                       << " layer=" << viz.layer
                       << " n_embd=" << viz.n_embd
                       << " n_vocab=" << viz.n_vocab
                       << " frames=" << viz.frames.size()
                       << " tokens=" << viz.token_count() << '\n';
-        } else {
+        } else if (display_root) {
             std::cout << "Waiting for resid_l8.bin ...\n";
+        } else {
+            std::cout << "Display node " << cluster.display_rank
+                      << " waiting for stream from display rank 0\n";
         }
 
         std::vector<float> rgba;
@@ -461,8 +592,7 @@ static int run_display(ClusterContext& cluster) {
         renderer.setRevealSeconds(2.0f);
 
         pid_t gpt2_pid = -1;
-        if (cluster.role == Role::Display && cluster.rank == 0 &&
-            std::getenv("VIZ_NO_GPT2") == nullptr) {
+        if (display_root && std::getenv("VIZ_NO_GPT2") == nullptr) {
             gpt2_pid = fork();
             if (gpt2_pid == 0) {
                 if (chdir("neurons/ggml") != 0) {
@@ -488,6 +618,7 @@ static int run_display(ClusterContext& cluster) {
         const float start_time = (float)glfwGetTime();
 
         bool  stream_dirty = false;
+        size_t broadcast_cursor = 0;
         float last_rebuild = -1.0f;
         float reveal_start = 0.0f;
 
@@ -504,7 +635,25 @@ static int run_display(ClusterContext& cluster) {
 
             const float t = (float)glfwGetTime() - start_time;
 
-            const int added = stream.poll(viz, stream_reset);
+            std::vector<uint8_t> root_packet;
+            int added = 0;
+            bool reset = false;
+
+            if (display_root) {
+                added = stream.poll(viz, reset);
+                if (reset) broadcast_cursor = 0;
+                if (stream.header_ready) {
+                    root_packet = make_frame_packet(viz, broadcast_cursor, reset);
+                    broadcast_cursor = viz.frames.size();
+                }
+            }
+
+            const std::vector<uint8_t> packet = broadcast_frame_packet(cluster, root_packet);
+            if (!display_root) {
+                added = apply_frame_packet(packet, viz, reset);
+            }
+
+            stream_reset = reset;
             if (stream_reset || added > 0) stream_dirty = true;
             if (stream_dirty && (t - last_rebuild > 0.25f)) {
                 build_scene(viz, rgba, edges, basis, stream_reset, false);

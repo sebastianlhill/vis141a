@@ -24,7 +24,7 @@ void main() {
     vec4 tok = texelFetch(uTokens, gl_VertexID);
     vec3 world = tok.xyz;
 
-    vec4 clip = uViewProj * vec4(world, 1.0);
+    vec4 clip = uViewProj * vec4(world, 0.5);
     vec2 ndc  = clip.xy / max(clip.w, 1e-6);
     vec2 ndcT = tileNDC(ndc);
 

@@ -42,6 +42,7 @@ struct ClusterContext {
     void share_tile_dimensions(int local_w, int local_h);
     bool all_true(bool local) const;
     void broadcast_int(int& v, int root = 0) const;
+    void broadcast_bytes(void* data, int bytes, int root = 0) const;
     void barrier() const;
     void finalize() const;
   private: 
