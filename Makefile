@@ -1,33 +1,35 @@
-ifeq ($(MPI),0)
-	CXX = mpic++
-	CXXFLAGS_EXTRA = -DUSE_MPI
-else 
-	CXX = g++
-	CXXFLAGS_EXTRA = 
-endif
+CXX := mpic++
+CXXFLAGS_EXTRA := -DUSE_MPI
 
-LDFLAGS = -lGL -ldl -lpthread -lX11 /usr/local/lib/libglfw3.a
+BUILD_DIR := build
+TARGET    := program
 
-TARGET = program
-CXXFLAGS = -MMD -MP -std=c++20 -Wall -O2 -Iinclude -Iinclude/imgui $(CXXFLAGS_EXTRA)
+CXXFLAGS := -std=c++20 -Wall -O2 -Iinclude $(CXXFLAGS_EXTRA)
+CPPFLAGS := -MMD -MP
+LDLIBS   := -lGL -ldl -lpthread -lX11 -lglfw
 
--include $(OBJS:.0=.d)
-
-SRCS = $(wildcard src/*.cpp src/*.c src/imgui/*.cpp)
+SRCS := $(wildcard src/*.cpp src/*.c)
+OBJS := $(SRCS:src/%.cpp=$(BUILD_DIR)/%.o)
+OBJS := $(OBJS:src/%.c=$(BUILD_DIR)/%.o)
+DEPS := $(OBJS:.o=.d)
 
 all: $(TARGET)
 
-OBJS = $(SRCS:.cpp=.o)
-OBJS := $(OBJS:.c=.o)
-
 $(TARGET): $(OBJS)
-	$(CXX) $(OBJS) -o $@ $(LDFLAGS)
+	$(CXX) $^ -o $@ $(LDLIBS)
 
-%.o: %.cpp
-	ccache $(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
-%.o: %.c
-	ccache $(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR):
+	mkdir -p $@
+
 clean:
-	$(RM) $(TARGET)
+	$(RM) -r $(BUILD_DIR) $(TARGET)
 
+-include $(DEPS)
+
+.PHONY: all clean

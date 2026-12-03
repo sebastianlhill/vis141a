@@ -4,10 +4,16 @@
 #include <iostream>
 #include <cstring> 
 #include <algorithm> 
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "cluster.h"
 #include "renderer.h"
 #include "window_manager.h"
+
+#include "viz_data.h"
 
 static bool shared_prologue(ClusterContext& cluster);
 
@@ -65,6 +71,297 @@ static bool shared_prologue(ClusterContext& cluster) {
 }
 
 
+static void build_knn_edges(const std::vector<float>& X, int n, int d, int k,
+                            std::vector<uint32_t>& edges) {
+    edges.clear();
+    if (n < 2 || d <= 0 || (int)X.size() != n * d) return;
+
+    // mean-center and L2-normalize so dot products are cosine similarity
+    std::vector<float> Z = X;
+    std::vector<double> mean((size_t)d, 0.0);
+    for (int i = 0; i < n; ++i)
+        for (int q = 0; q < d; ++q) mean[(size_t)q] += Z[(size_t)i*d + q];
+    for (int q = 0; q < d; ++q) mean[(size_t)q] /= (double)n;
+
+    for (int i = 0; i < n; ++i) {
+        double norm = 0.0;
+        for (int q = 0; q < d; ++q) {
+            const float value = Z[(size_t)i*d + q] - (float)mean[(size_t)q];
+            Z[(size_t)i*d + q] = value;
+            norm += (double)value * (double)value;
+        }
+        const float inv = (norm > 1e-12) ? (float)(1.0 / std::sqrt(norm)) : 0.0f;
+        for (int q = 0; q < d; ++q) Z[(size_t)i*d + q] *= inv;
+    }
+
+    const int kk = std::min(k, n - 1);
+    std::vector<std::vector<int>> knn((size_t)n);
+    std::vector<std::pair<float, int>> sims;
+    sims.reserve((size_t)n - 1);
+
+    for (int i = 0; i < n; ++i) {
+        sims.clear();
+        const float* zi = &Z[(size_t)i*d];
+        for (int j = 0; j < n; ++j) {
+            if (j == i) continue;
+            const float* zj = &Z[(size_t)j*d];
+            double dot = 0.0;
+            for (int q = 0; q < d; ++q) dot += (double)zi[q] * (double)zj[q];
+            sims.push_back({ (float)dot, j });
+        }
+        std::sort(sims.begin(), sims.end(),
+                  [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second < b.second;
+                  });
+        knn[(size_t)i].reserve((size_t)kk);
+        for (int t = 0; t < kk; ++t) knn[(size_t)i].push_back(sims[(size_t)t].second);
+    }
+
+    std::vector<uint8_t> adj((size_t)n * (size_t)n, 0);
+    auto add_edge = [&](int a, int b) {
+        if (a == b) return;
+        if (a > b) std::swap(a, b);
+        if (adj[(size_t)a * n + b]) return;
+        adj[(size_t)a * n + b] = 1;
+        edges.push_back((uint32_t)a);
+        edges.push_back((uint32_t)b);
+    };
+
+    // sequence backbone first, then mutual kNN
+    for (int i = 0; i + 1 < n; ++i) add_edge(i, i + 1);
+    for (int i = 0; i < n; ++i) {
+        for (int j : knn[(size_t)i]) {
+            if (std::find(knn[(size_t)j].begin(), knn[(size_t)j].end(), i) != knn[(size_t)j].end()) {
+                add_edge(i, j);
+            }
+        }
+    }
+}
+
+struct Pca3Result {
+    std::vector<float> scores;          // n_tokens * 3
+    std::vector<float> mean;            // d
+    std::vector<float> basis;           // 3 * d
+    float eigenvalues[3] = { 0.0f, 0.0f, 0.0f };
+    float explained[3]   = { 0.0f, 0.0f, 0.0f };
+};
+
+// Top-3 PCA via the N x N Gram matrix: C = X^T X has the same non-zero
+// eigenvalues as G = X X^T, and its unit eigenvectors are X^T v / sqrt(lambda).
+static bool pca3_projection(const std::vector<float>& X, int n, int d, Pca3Result& out) {
+    if (n < 3 || d <= 0 || (int)X.size() != n * d) return false;
+
+    std::vector<float> c = X;
+    std::vector<double> mean((size_t)d, 0.0);
+    for (int i = 0; i < n; ++i) {
+        for (int k = 0; k < d; ++k) mean[(size_t)k] += c[(size_t)i*d + k];
+    }
+    for (int k = 0; k < d; ++k) mean[(size_t)k] /= (double)n;
+    for (int i = 0; i < n; ++i) {
+        for (int k = 0; k < d; ++k) c[(size_t)i*d + k] -= (float)mean[(size_t)k];
+    }
+
+    std::vector<double> G((size_t)n * (size_t)n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        for (int j = i; j < n; ++j) {
+            const float* a = &c[(size_t)i*d];
+            const float* b = &c[(size_t)j*d];
+            double s = 0.0;
+            for (int k = 0; k < d; ++k) s += (double)a[k] * (double)b[k];
+            G[(size_t)i*n + j] = s;
+            G[(size_t)j*n + i] = s;
+        }
+    }
+
+    double trace = 0.0;
+    for (int i = 0; i < n; ++i) trace += G[(size_t)i*n + i];
+
+    out.scores.assign((size_t)n * 3, 0.0f);
+    out.mean.resize((size_t)d);
+    out.basis.assign((size_t)3 * (size_t)d, 0.0f);
+    for (int k = 0; k < d; ++k) out.mean[(size_t)k] = (float)mean[(size_t)k];
+
+    for (int comp = 0; comp < 3; ++comp) {
+        std::vector<double> v((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            v[(size_t)i] = std::sin((double)(i + 1) * (comp + 1) * 0.73)
+                         + std::cos((double)(i + 1) * (comp + 1) * 1.37);
+        }
+        double vn = 0.0;
+        for (double x : v) vn += x * x;
+        vn = std::sqrt(vn);
+        if (vn < 1e-12) continue;
+        for (double& x : v) x /= vn;
+
+        for (int it = 0; it < 120; ++it) {
+            std::vector<double> w((size_t)n, 0.0);
+            for (int i = 0; i < n; ++i) {
+                const double* row = &G[(size_t)i*n];
+                double s = 0.0;
+                for (int j = 0; j < n; ++j) s += row[j] * v[(size_t)j];
+                w[(size_t)i] = s;
+            }
+            double wn = 0.0;
+            for (double x : w) wn += x * x;
+            wn = std::sqrt(wn);
+            if (wn < 1e-14) { std::fill(v.begin(), v.end(), 0.0); break; }
+
+            double dot = 0.0;
+            for (int i = 0; i < n; ++i) {
+                w[(size_t)i] /= wn;
+                dot += w[(size_t)i] * v[(size_t)i];
+            }
+            v.swap(w);
+            if (dot > 1.0 - 1e-12) break;
+        }
+
+        double lambda = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double* row = &G[(size_t)i*n];
+            double s = 0.0;
+            for (int j = 0; j < n; ++j) s += row[j] * v[(size_t)j];
+            lambda += v[(size_t)i] * s;
+        }
+        if (lambda < 1e-12) lambda = 0.0;
+
+        out.eigenvalues[comp] = (float)lambda;
+        out.explained[comp]   = (trace > 1e-12) ? (float)(lambda / trace) : 0.0f;
+
+        const double scale = std::sqrt(lambda);
+        const double inv   = (lambda > 1e-12) ? (1.0 / scale) : 0.0;
+        for (int dd = 0; dd < d; ++dd) {
+            double s = 0.0;
+            for (int i = 0; i < n; ++i) s += v[(size_t)i] * (double)c[(size_t)i*d + dd];
+            out.basis[(size_t)comp*d + dd] = (float)(s * inv);
+        }
+        for (int i = 0; i < n; ++i) {
+            out.scores[(size_t)i*3 + comp] = (float)(v[(size_t)i] * scale);
+        }
+
+        if (lambda > 0.0) {
+            for (int i = 0; i < n; ++i) {
+                const double vi = v[(size_t)i];
+                double* row = &G[(size_t)i*n];
+                for (int j = 0; j < n; ++j) row[j] -= lambda * vi * v[(size_t)j];
+            }
+        }
+    }
+
+    return true;
+}
+
+struct SceneBasis {
+    std::vector<float> mean;
+    std::vector<float> basis;   // 3 * n_dim
+    float minv[3] = { 0.0f, 0.0f, 0.0f };
+    float maxv[3] = { 0.0f, 0.0f, 0.0f };
+    bool valid = false;
+};
+
+static void build_scene(const VizFrame& viz,
+                        std::vector<float>& rgba,
+                        std::vector<uint32_t>& edges,
+                        SceneBasis& basis,
+                        bool recompute_pca,
+                        bool verbose) {
+    rgba.clear();
+    edges.clear();
+
+    const int n_tokens = (int)viz.token_count();
+    const int n_dim    = viz.n_embd;
+    if (n_tokens <= 0 || n_dim <= 0) {
+        if (recompute_pca) basis = SceneBasis{};
+        return;
+    }
+
+    std::vector<float> X((size_t)n_tokens * (size_t)n_dim);
+    std::vector<float> times((size_t)n_tokens);
+    int64_t max_pos = 0;
+    size_t row = 0;
+
+    for (const TokenFrame& fr : viz.frames) {
+        for (size_t t = 0; t < fr.ids.size(); ++t, ++row) {
+            const float* v = fr.vecs.data() + t * (size_t)n_dim;
+            std::memcpy(&X[row * (size_t)n_dim], v, (size_t)n_dim * sizeof(float));
+            times[row] = (float)(fr.n_past + (int64_t)t);
+            max_pos = std::max(max_pos, fr.n_past + (int64_t)t);
+        }
+    }
+
+    build_knn_edges(X, n_tokens, n_dim, 4, edges);
+
+    if (recompute_pca || !basis.valid) {
+        Pca3Result pca;
+        const bool have_pca = pca3_projection(X, n_tokens, n_dim, pca);
+        basis = SceneBasis{};
+
+        if (have_pca) {
+            basis.mean  = pca.mean;
+            basis.basis = pca.basis;
+            basis.valid = true;
+            for (int d = 0; d < 3; ++d) {
+                basis.minv[d] = 1e30f;
+                basis.maxv[d] = -1e30f;
+                for (int i = 0; i < n_tokens; ++i) {
+                    const float value = pca.scores[(size_t)i*3 + d];
+                    basis.minv[d] = std::min(basis.minv[d], value);
+                    basis.maxv[d] = std::max(basis.maxv[d], value);
+                }
+            }
+        } else {
+            for (int d = 0; d < 3; ++d) {
+                basis.minv[d] = 1e30f;
+                basis.maxv[d] = -1e30f;
+                for (int i = 0; i < n_tokens; ++i) {
+                    const float value = X[(size_t)i*n_dim + d];
+                    basis.minv[d] = std::min(basis.minv[d], value);
+                    basis.maxv[d] = std::max(basis.maxv[d], value);
+                }
+            }
+        }
+
+        if (verbose) {
+            std::cout << "Edges: " << (edges.size() / 2)
+                      << " (sequence backbone + mutual kNN k=4)\n";
+            if (have_pca) {
+                std::cout << "PCA3:";
+                for (int k = 0; k < 3; ++k) {
+                    std::cout << " e" << k << "=" << pca.eigenvalues[k]
+                              << " (" << (100.0f * pca.explained[k]) << "%)";
+                }
+                std::cout << '\n';
+            } else {
+                std::cout << "PCA3: not enough tokens, using first 3 dims\n";
+            }
+        }
+    }
+
+    auto value_at = [&](int i, int d) -> float {
+        if (!basis.valid) return X[(size_t)i*n_dim + d];
+        const float* v = &X[(size_t)i*n_dim];
+        double s = 0.0;
+        for (int k = 0; k < n_dim; ++k) {
+            s += ((double)v[k] - (double)basis.mean[(size_t)k]) *
+                 (double)basis.basis[(size_t)d*n_dim + k];
+        }
+        return (float)s;
+    };
+
+    const float rt = (max_pos > 0) ? (float)max_pos : 1.0f;
+
+    rgba.reserve((size_t)n_tokens * 4);
+    for (int i = 0; i < n_tokens; ++i) {
+        for (int d = 0; d < 3; ++d) {
+            const float value = value_at(i, d);
+            const float range = (basis.maxv[d] > basis.minv[d])
+                ? (basis.maxv[d] - basis.minv[d]) : 1.0f;
+            rgba.push_back(((value - basis.minv[d]) / range) * 2.0f - 1.0f);
+        }
+        rgba.push_back(times[(size_t)i] / rt);
+    }
+}
+
 static int run_display(ClusterContext& cluster) {
         WindowManager wm(cluster.tile_width, cluster.tile_height, "video wall", /*fullscreen*/ false);
         GLFWwindow* window = wm.getWindow();
@@ -102,15 +399,67 @@ static int run_display(ClusterContext& cluster) {
               << " tile=" << tile.tile_width << "x" << tile.tile_height
               << " global=" << tile.global_width << "x" << tile.global_height << '\n';
        
+
+        NeuronStream stream;
+        stream.open("resid_l8.bin");
+
+        VizFrame viz;
+        bool stream_reset = false;
+        stream.poll(viz, stream_reset);
+
+        if (stream.header_ready) {
+            std::cout << "Streaming " << (viz.kind == 1 ? "tok_embd" : "residual")
+                      << " layer=" << viz.layer
+                      << " n_embd=" << viz.n_embd
+                      << " n_vocab=" << viz.n_vocab
+                      << " frames=" << viz.frames.size()
+                      << " tokens=" << viz.token_count() << '\n';
+        } else {
+            std::cout << "Waiting for resid_l8.bin ...\n";
+        }
+
+        std::vector<float> rgba;
+        std::vector<uint32_t> edges;
+        SceneBasis basis;
+        build_scene(viz, rgba, edges, basis, true, true);
+
         Renderer renderer;
         if (!renderer.init(
                            "shaders/fullscreen.vert",
-                           "shaders/fbm.frag")) {
+                           "shaders/background.frag")) {
             return -1;
         }
+        if (!renderer.initTokenPass(
+                           "shaders/tokens.vert",
+                           "shaders/tokens.frag")) {
+            renderer.shutdown();
+            return -1;
+        }
+        if (!renderer.initPathPass(
+                           "shaders/path.vert",
+                           "shaders/path.frag")) {
+            renderer.shutdown();
+            return -1;
+        }
+        if (!renderer.initPostProcess(
+                           "shaders/fullscreen.vert",
+                           "shaders/post.frag",
+                           "shaders/feedback.frag",
+                           tile.tile_width, tile.tile_height, 24,
+                           fbWidth, fbHeight)) {
+            renderer.shutdown();
+            return -1;
+        }
+        renderer.uploadTokens(rgba);
+        renderer.uploadEdges(edges);
+        renderer.setRevealSeconds(2.0f);
         //auto now = std::chrono::steady_clock::now().time_since_epoch();
         //float t = std::chrono::duration<float>(now).count();
         const float start_time = (float)glfwGetTime();
+
+        bool  stream_dirty = false;
+        float last_rebuild = -1.0f;
+        float reveal_start = 0.0f;
 
         int running = 1;
         while (running) {
@@ -125,7 +474,23 @@ static int run_display(ClusterContext& cluster) {
 
             const float t = (float)glfwGetTime() - start_time;
 
-            renderer.renderFrame(tile, t);
+            const int added = stream.poll(viz, stream_reset);
+            if (stream_reset || added > 0) stream_dirty = true;
+            if (stream_dirty && (t - last_rebuild > 0.25f)) {
+                build_scene(viz, rgba, edges, basis, stream_reset, false);
+                renderer.uploadTokens(rgba);
+                renderer.uploadEdges(edges);
+                if (stream_reset) {
+                    renderer.clearHistory();
+                    reveal_start = t;
+                }
+                stream_reset = false;
+                stream_dirty = false;
+                last_rebuild = t;
+            }
+
+            renderer.setCamera(t, (float)tile.global_width / (float)tile.global_height);
+            renderer.renderScene(tile, t - reveal_start);
             wm.swapBuffers();
         }
 
