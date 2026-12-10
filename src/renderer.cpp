@@ -146,6 +146,9 @@ bool Renderer::initTokenPass(
     u_tokenView_       = glGetUniformLocation(token_program_, "uView");
     u_tokenTileRect_   = glGetUniformLocation(token_program_, "uTileRect");
     u_tokenPointSize_  = glGetUniformLocation(token_program_, "uPointSize");
+    u_tokenOpacity_    = glGetUniformLocation(token_program_, "uTokenOpacity");
+    u_tokenSceneZoom_  = glGetUniformLocation(token_program_, "uSceneZoom");
+    u_tokenScenePan_   = glGetUniformLocation(token_program_, "uScenePan");
     u_tokenTime_       = glGetUniformLocation(token_program_, "uTime");
     u_tokenReveal_     = glGetUniformLocation(token_program_, "uRevealSeconds");
 
@@ -172,6 +175,11 @@ bool Renderer::initPathPass(
     u_pathThick_      = glGetUniformLocation(path_program_, "uPathThick");
     u_pathThin_       = glGetUniformLocation(path_program_, "uPathThin");
     u_pathCurvature_  = glGetUniformLocation(path_program_, "uPathCurvature");
+    u_pathOpacity_    = glGetUniformLocation(path_program_, "uPathOpacity");
+    u_pathHead_       = glGetUniformLocation(path_program_, "uPathHead");
+    u_pathFade_       = glGetUniformLocation(path_program_, "uPathFade");
+    u_pathSceneZoom_  = glGetUniformLocation(path_program_, "uSceneZoom");
+    u_pathScenePan_   = glGetUniformLocation(path_program_, "uScenePan");
     u_pathTime_       = glGetUniformLocation(path_program_, "uTime");
     u_pathReveal_     = glGetUniformLocation(path_program_, "uRevealSeconds");
     u_pathEdges_      = glGetUniformLocation(path_program_, "uEdges");
@@ -261,6 +269,56 @@ bool Renderer::initPostProcess(const std::string& vert_path,
     return true;
 }
 
+bool Renderer::initBoundsPass(const std::string& vert_path, const std::string& frag_path) {
+    bounds_program_ = loadShaderProgram(vert_path, frag_path);
+    if (bounds_program_ == 0) {
+        std::cerr << "Failed to load bounds shader program\n";
+        return false;
+    }
+
+    u_boundsViewProj_ = glGetUniformLocation(bounds_program_, "uViewProj");
+    u_boundsTileRect_ = glGetUniformLocation(bounds_program_, "uTileRect");
+    u_boundsColor_    = glGetUniformLocation(bounds_program_, "uBoundsColor");
+    u_boundsSceneZoom_ = glGetUniformLocation(bounds_program_, "uSceneZoom");
+    u_boundsScenePan_  = glGetUniformLocation(bounds_program_, "uScenePan");
+
+    const float corners[8][3] = {
+        { -1.0f, -1.0f, -1.0f }, {  1.0f, -1.0f, -1.0f },
+        {  1.0f,  1.0f, -1.0f }, { -1.0f,  1.0f, -1.0f },
+        { -1.0f, -1.0f,  1.0f }, {  1.0f, -1.0f,  1.0f },
+        {  1.0f,  1.0f,  1.0f }, { -1.0f,  1.0f,  1.0f },
+    };
+    const int edges[12][2] = {
+        { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+        { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+        { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+    };
+
+    std::vector<float> verts;
+    verts.reserve(12 * 2 * 3);
+    for (const auto& e : edges) {
+        for (int end = 0; end < 2; ++end) {
+            const float* c = corners[e[end]];
+            verts.push_back(c[0]);
+            verts.push_back(c[1]);
+            verts.push_back(c[2]);
+        }
+    }
+
+    glGenVertexArrays(1, &bounds_vao_);
+    glGenBuffers(1, &bounds_vbo_);
+    glBindVertexArray(bounds_vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, bounds_vbo_);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)(verts.size() * sizeof(float)),
+                 verts.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return true;
+}
+
 void Renderer::renderPath(const TileInfo& tile, float time_seconds) {
     if (path_program_ == 0 || edge_count_ <= 0) return;
 
@@ -271,11 +329,16 @@ void Renderer::renderPath(const TileInfo& tile, float time_seconds) {
     tile_rect(tile, path_rect);
     glUniform4f(u_pathTileRect_, path_rect[0], path_rect[1], path_rect[2], path_rect[3]);
     glUniform2f(u_pathGlobalSize_,(float)tile.global_width, (float)tile.global_height);
-    glUniform1f(u_pathThick_,      7.0f);
-    glUniform1f(u_pathThin_,       2.0f);
-    glUniform1f(u_pathCurvature_,  0.18f);
+    glUniform1f(u_pathThick_,      params_.path_thick);
+    glUniform1f(u_pathThin_,       params_.path_thin);
+    glUniform1f(u_pathCurvature_,  params_.path_curvature);
+    glUniform1f(u_pathOpacity_,    params_.path_opacity);
+    glUniform1f(u_pathHead_,       params_.path_head);
+    glUniform1f(u_pathFade_,       params_.path_fade);
+    glUniform1f(u_pathSceneZoom_,  params_.scene_zoom);
+    glUniform2f(u_pathScenePan_,   params_.scene_pan_x, params_.scene_pan_y);
     glUniform1f(u_pathTime_,       time_seconds);
-    glUniform1f(u_pathReveal_,     reveal_seconds_);
+    glUniform1f(u_pathReveal_,     params_.reveal_seconds);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_BUFFER, token_texture_);
@@ -351,9 +414,12 @@ void Renderer::renderTokens(const TileInfo& tile, float time_seconds) {
     float token_rect[4];
     tile_rect(tile, token_rect);
     glUniform4f(u_tokenTileRect_, token_rect[0], token_rect[1], token_rect[2], token_rect[3]);
-    glUniform1f(u_tokenPointSize_, 0.0f);
+    glUniform1f(u_tokenPointSize_, params_.point_size);
+    glUniform1f(u_tokenOpacity_,   params_.token_opacity);
+    glUniform1f(u_tokenSceneZoom_, params_.scene_zoom);
+    glUniform2f(u_tokenScenePan_,  params_.scene_pan_x, params_.scene_pan_y);
     glUniform1f(u_tokenTime_,      time_seconds);
-    glUniform1f(u_tokenReveal_,    reveal_seconds_);
+    glUniform1f(u_tokenReveal_,    params_.reveal_seconds);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_BUFFER, token_texture_);
@@ -373,6 +439,12 @@ void Renderer::renderTokens(const TileInfo& tile, float time_seconds) {
 
 void Renderer::setRevealSeconds(float seconds) {
     reveal_seconds_ = seconds;
+    params_.reveal_seconds = seconds;
+}
+
+void Renderer::setParams(const VizParams& params) {
+    params_ = params;
+    reveal_seconds_ = params.reveal_seconds;
 }
 
 void Renderer::clearHistory() {
@@ -419,7 +491,7 @@ void Renderer::renderScene(const TileInfo& tile, float time_seconds) {
     glDisable(GL_BLEND);
     glUniform1i(u_feedbackScene_, 0);
     glUniform1i(u_feedbackHistory_, 1);
-    glUniform1f(u_feedbackDecay_, 0.94f);
+    glUniform1f(u_feedbackDecay_, params_.feedback_decay);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, scene_tex_);
@@ -454,8 +526,8 @@ void Renderer::renderScene(const TileInfo& tile, float time_seconds) {
     glUniform2f(u_postGlobalSize_, (float)tile.global_width, (float)tile.global_height);
     glUniform2f(u_postTileOffset_, (float)tile.offset_x, (float)tile.offset_y);
     glUniform2f(u_postTileSize_,   (float)tile.tile_width, (float)tile.tile_height);
-    glUniform1f(u_postBlur_,       2.0f);
-    glUniform1f(u_postChroma_,     6.0f);
+    glUniform1f(u_postBlur_,       params_.blur_radius);
+    glUniform1f(u_postChroma_,     params_.chroma);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, history_tex_[history_index_]);
@@ -465,6 +537,33 @@ void Renderer::renderScene(const TileInfo& tile, float time_seconds) {
     glBindVertexArray(0);
 
     glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+}
+
+void Renderer::renderBounds(const TileInfo& tile) {
+    if (bounds_program_ == 0 || bounds_vao_ == 0) return;
+
+    glViewport(0, 0, window_w_, window_h_);
+    glUseProgram(bounds_program_);
+
+    glUniformMatrix4fv(u_boundsViewProj_, 1, GL_FALSE, viewProj_);
+    float rect[4];
+    tile_rect(tile, rect);
+    glUniform4f(u_boundsTileRect_, rect[0], rect[1], rect[2], rect[3]);
+    glUniform4f(u_boundsColor_, 0.10f, 1.0f, 0.30f, 0.85f);
+    glUniform1f(u_boundsSceneZoom_, params_.scene_zoom);
+    glUniform2f(u_boundsScenePan_,  params_.scene_pan_x, params_.scene_pan_y);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glLineWidth(2.0f);
+
+    glBindVertexArray(bounds_vao_);
+    glDrawArrays(GL_LINES, 0, 24);
+    glBindVertexArray(0);
+
+    glLineWidth(1.0f);
+    glDisable(GL_BLEND);
     glUseProgram(0);
 }
 
@@ -480,6 +579,9 @@ void Renderer::shutdown() {
     if (path_vao_)       glDeleteVertexArrays(1, &path_vao_);
     if (edge_buffer_)    glDeleteBuffers(1, &edge_buffer_);
     if (edge_texture_)   glDeleteTextures(1, &edge_texture_);
+    if (bounds_program_) glDeleteProgram(bounds_program_);
+    if (bounds_vao_)     glDeleteVertexArrays(1, &bounds_vao_);
+    if (bounds_vbo_)     glDeleteBuffers(1, &bounds_vbo_);
     if (post_program_)   glDeleteProgram(post_program_);
     if (feedback_program_) glDeleteProgram(feedback_program_);
     if (scene_fbo_)      glDeleteFramebuffers(1, &scene_fbo_);
@@ -492,6 +594,7 @@ void Renderer::shutdown() {
     token_program_  = token_vao_ = token_buffer_ = token_texture_ = 0;
     path_program_   = path_vao_ = 0;
     edge_buffer_    = edge_texture_ = 0;
+    bounds_program_ = bounds_vao_ = bounds_vbo_ = 0;
     post_program_   = scene_fbo_ = scene_tex_ = feedback_program_ = 0;
     history_fbo_[0] = history_fbo_[1] = 0;
     history_tex_[0] = history_tex_[1] = 0;

@@ -14,6 +14,8 @@ uniform usamplerBuffer uEdges;
 uniform float         uPathThick;      // width at the endpoints (pixels)
 uniform float         uPathThin;       // width in the middle (pixels)
 uniform float         uPathCurvature;  // sideways bend as a fraction of edge length
+uniform float         uSceneZoom;
+uniform vec2          uScenePan;
 
 out float vSide;
 flat out float vSeq;
@@ -69,6 +71,8 @@ void main() {
     vec4 c1 = uViewProj * vec4(p1, 1.0);
     vec2 ndc0 = c0.xy / max(c0.w, 1e-6);
     vec2 ndc1 = c1.xy / max(c1.w, 1e-6);
+    ndc0 = ndc0 * uSceneZoom + uScenePan;
+    ndc1 = ndc1 * uSceneZoom + uScenePan;
 
     // expand in screen pixels so thickness stays consistent on the wall
     vec2 px0 = ndc0 * 0.5 * uGlobalSize;

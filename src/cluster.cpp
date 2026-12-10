@@ -5,6 +5,7 @@
 #endif
 
 #include <cmath>
+#include <cstdlib>
 
 ClusterContext ClusterContext::init(int argc, char** argv) {
     ClusterContext ctx;
@@ -23,7 +24,10 @@ ClusterContext ClusterContext::init(int argc, char** argv) {
     
     // local rank 0 on each machine becomes in charge of display 
     // the rest are for compute 
-    ctx.role = (ctx.local_rank == 0) ? Role::Display : Role::Compute;
+    // VIZ_LOCAL_WALL=1 forces every rank to be a display (single-machine test)
+    const char* local_wall = std::getenv("VIZ_LOCAL_WALL");
+    const bool force_display = local_wall != nullptr && std::atoi(local_wall) != 0;
+    ctx.role = (force_display || ctx.local_rank == 0) ? Role::Display : Role::Compute;
     int color = (ctx.role == Role::Display) ? 0 : 1;
 
     MPI_Comm_split(MPI_COMM_WORLD, color, ctx.rank, (ctx.role == Role::Display) ? &ctx.display_comm : &ctx.compute_comm);

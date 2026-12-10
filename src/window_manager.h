@@ -9,6 +9,7 @@ class WindowManager
     ~WindowManager();
 
     bool shouldClose() const;
+    void setPosition(int x, int y);
     void pollEvents() const;
     void swapBuffers() const;
 

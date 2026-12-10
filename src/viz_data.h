@@ -153,6 +153,7 @@ struct NeuronStream {
     std::string path;
     std::ifstream file;
     std::streamoff offset = 0;
+    std::streamoff last_size = 0;
     bool header_ready = false;
     int32_t kind = 0, layer = 0, n_embd = 0, n_vocab = 0;
 
@@ -160,6 +161,14 @@ struct NeuronStream {
         path = p;
         file.open(path, std::ios::binary);
         return file.is_open();
+    }
+
+    bool at_end() const { return last_size > 0 && offset >= last_size; }
+
+    void rewind() {
+        file.clear();
+        offset = 0;
+        header_ready = false;
     }
 
     // Appends new frames to viz. Returns the number added. `reset` is true when
@@ -177,6 +186,7 @@ struct NeuronStream {
         file.seekg(0, std::ios::end);
         const std::streamoff size = file.tellg();
         if (size < 0) return 0;
+        last_size = size;
 
         if (size < 32) {
             if (!viz.frames.empty()) {

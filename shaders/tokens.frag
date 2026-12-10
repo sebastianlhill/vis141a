@@ -7,6 +7,7 @@ out vec4 FragColor;
 
 uniform float uTime;
 uniform float uRevealSeconds;
+uniform float uTokenOpacity;
 
 vec3 palette(float t) {
     vec3 a = vec3(0.05, 0.10, 0.35);   // deep blue
@@ -40,5 +41,5 @@ void main() {
     color += vec3(0.8, 0.9, 1.0) * head * 0.8;
 
     color *= (0.7 + 0.6 * vSeq) * mix(1.0, 0.5, blur);
-    FragColor = vec4(color, alpha * reveal * mix(1.0, 0.45, blur));
+    FragColor = vec4(color, alpha * reveal * mix(1.0, 0.45, blur) * uTokenOpacity);
 }
