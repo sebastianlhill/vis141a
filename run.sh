@@ -1,2 +1,11 @@
 #!/bin/bash
-mpiexec -np 4 -x DISPLAY=:0.0 ./program
+set -e
+cd "$(dirname "$0")"
+
+export DISPLAY="${DISPLAY:-:0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+
+exec mpiexec -np 1 \
+    -x DISPLAY \
+    -x WAYLAND_DISPLAY \
+    ./program

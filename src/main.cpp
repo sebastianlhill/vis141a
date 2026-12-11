@@ -4,10 +4,12 @@
 #include <iostream>
 #include <cstring> 
 #include <algorithm> 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <poll.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,7 +17,6 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <unistd.h>
 
 #include "cluster.h"
@@ -28,16 +29,40 @@
 
 #include "viz_data.h"
 
+static volatile sig_atomic_t g_sigint = 0;
+static bool g_verbose = false;
+
+namespace {
+class NullBuffer : public std::streambuf {
+protected:
+    int overflow(int c) override { return c; }
+};
+NullBuffer g_null_buffer;
+}
+
+static void show_input_prompt() {
+    const ssize_t n = write(STDOUT_FILENO, "> ", 2);
+    (void)n;
+}
+
+static void handle_sigint(int) {
+    g_sigint = 1;
+}
+
 static bool shared_prologue(ClusterContext& cluster);
 
 static int run_display(ClusterContext& cluster);
 static int run_compute(ClusterContext& cluster);
+static int run_builder(ClusterContext& cluster);
 
 static void error_callback(int error, const char* description) {
     std::cerr << "glfw error " << error << " : " << description << '\n';
 }
 
 int main(int argc, char** argv) {
+    g_verbose = std::getenv("VIZ_VERBOSE") != nullptr;
+    if (!g_verbose) std::cout.rdbuf(&g_null_buffer);
+
     ClusterContext cluster = ClusterContext::init(argc, argv);
 
     std::cout << "Hello from process " << cluster.rank
@@ -78,10 +103,20 @@ static bool shared_prologue(ClusterContext& cluster) {
     tile_h = std::atoi(env_h);
   } else if (cluster.role == Role::Display) {
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-    if (mode) { 
-      tile_w = mode->width;
-      tile_h = mode->height;  
+    if (monitor && cluster.grid_cols == 1 && cluster.grid_rows == 1) {
+      int wx = 0, wy = 0, ww = 0, wh = 0;
+      glfwGetMonitorWorkarea(monitor, &wx, &wy, &ww, &wh);
+      if (ww > 0 && wh > 0) {
+        tile_w = ww;
+        tile_h = wh;
+      }
+    }
+    if (tile_w <= 0 || tile_h <= 0) {
+      const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+      if (mode) {
+        tile_w = mode->width;
+        tile_h = mode->height;
+      }
     }
   }
   cluster.share_tile_dimensions(tile_w, tile_h);
@@ -270,6 +305,7 @@ static bool pca3_projection(const std::vector<float>& X, int n, int d, Pca3Resul
 }
 
 static void put_bytes(std::vector<uint8_t>& out, const void* data, size_t n) {
+    if (n == 0) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     out.insert(out.end(), p, p + n);
 }
@@ -291,6 +327,7 @@ struct PacketReader {
     }
 
     bool read(void* dst, size_t n) {
+        if (n == 0) return ok;
         if (!ok || p + n > end) { ok = false; return false; }
         std::memcpy(dst, p, n);
         p += n;
@@ -298,6 +335,7 @@ struct PacketReader {
     }
 };
 
+// Raw frames forwarded from the display root to the compute builder.
 // Packet: reset, kind, layer, n_embd, n_vocab, count, then frames.
 static std::vector<uint8_t> make_frame_packet(const VizFrame& viz,
                                               size_t from,
@@ -374,25 +412,116 @@ static int apply_frame_packet(const std::vector<uint8_t>& data,
     return added;
 }
 
-static std::vector<uint8_t> broadcast_frame_packet(ClusterContext& cluster,
-                                                    const std::vector<uint8_t>& root_packet) {
-#ifdef USE_MPI
+// Scene output (positions + edges) built once on the display root and shared
+// with every display.
+struct SceneData {
+    bool reset   = false;   // new prompt: clear feedback history, restart reveal
+    bool changed = false;   // positions/edges were rebuilt this frame
+    std::vector<float>   rgba;     // n_tokens * 4
+    std::vector<uint32_t> edges;   // pairs of token indices
+};
+
+static std::vector<uint8_t> make_scene_packet(const SceneData& s) {
+    std::vector<uint8_t> out;
+    put_i32(out, s.reset ? 1 : 0);
+    put_i32(out, s.changed ? 1 : 0);
+    put_i32(out, (int32_t)(s.rgba.size() / 4));
+    put_i32(out, (int32_t)s.edges.size());
+    put_bytes(out, s.rgba.data(), s.rgba.size() * sizeof(float));
+    put_bytes(out, s.edges.data(), s.edges.size() * sizeof(uint32_t));
+    return out;
+}
+
+static bool parse_scene_packet(const std::vector<uint8_t>& data, SceneData& s) {
+    PacketReader r{ data.data(), data.data() + data.size() };
+    const int32_t reset    = r.get<int32_t>();
+    const int32_t changed  = r.get<int32_t>();
+    const int32_t n_tokens = r.get<int32_t>();
+    const int32_t n_edges  = r.get<int32_t>();
+    if (!r.ok || n_tokens < 0 || n_edges < 0) return false;
+
+    s.reset   = reset != 0;
+    s.changed = changed != 0;
+    s.rgba.resize((size_t)n_tokens * 4);
+    s.edges.resize((size_t)n_edges);
+    if (!r.read(s.rgba.data(), s.rgba.size() * sizeof(float))) return false;
+    if (!r.read(s.edges.data(), s.edges.size() * sizeof(uint32_t))) return false;
+    return true;
+}
+
+static std::vector<uint8_t> make_prompt_log_packet(const std::vector<std::string>& log) {
+    std::vector<uint8_t> out;
+    put_i32(out, (int32_t)log.size());
+    for (const std::string& msg : log) {
+        put_i32(out, (int32_t)msg.size());
+        put_bytes(out, msg.data(), msg.size());
+    }
+    return out;
+}
+
+static bool apply_prompt_log_packet(const std::vector<uint8_t>& data,
+                                    std::vector<std::string>& log) {
+    PacketReader r{ data.data(), data.data() + data.size() };
+    const int32_t n = r.get<int32_t>();
+    if (!r.ok || n < 0 || n > 10000) return false;
+
+    std::vector<std::string> next;
+    next.reserve((size_t)n);
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t len = r.get<int32_t>();
+        if (!r.ok || len < 0 || len > (1 << 20)) return false;
+        std::string msg;
+        msg.resize((size_t)len);
+        if (len > 0 && !r.read(msg.data(), (size_t)len)) return false;
+        next.push_back(std::move(msg));
+    }
+    log = std::move(next);
+    return true;
+}
+
+// Size-prefixed broadcast of a byte packet over MPI_COMM_WORLD. `is_root`
+// supplies the payload; everyone else receives it.
+static std::vector<uint8_t> bcast_packet(ClusterContext& cluster,
+                                         const std::vector<uint8_t>& root_packet,
+                                         int root_rank,
+                                         bool is_root) {
     int32_t size = (int32_t)root_packet.size();
-    cluster.broadcast_bytes(&size, sizeof(size), 0);
+    cluster.broadcast_world_bytes(&size, sizeof(size), root_rank);
     if (size < 0 || size > (1 << 26)) return {};
 
     std::vector<uint8_t> packet((size_t)size);
     if (size > 0) {
-        if (cluster.display_rank == 0) {
-            std::memcpy(packet.data(), root_packet.data(), (size_t)size);
-        }
-        cluster.broadcast_bytes(packet.data(), size, 0);
+        if (is_root) std::memcpy(packet.data(), root_packet.data(), (size_t)size);
+        cluster.broadcast_world_bytes(packet.data(), size, root_rank);
     }
     return packet;
-#else
-    (void)cluster;
-    return root_packet;
-#endif
+}
+
+// Broadcasts the scene from the builder to all world ranks (displays consume
+// it, idle compute ranks discard it). The builder's own copy is returned
+// unchanged; other ranks parse the broadcast.
+static SceneData distribute_scene(ClusterContext& cluster,
+                                  const SceneData& root_scene,
+                                  bool is_builder) {
+    std::vector<uint8_t> root_packet;
+    if (is_builder) root_packet = make_scene_packet(root_scene);
+
+    std::vector<uint8_t> packet = bcast_packet(cluster, root_packet,
+                                               cluster.builder_rank, is_builder);
+    if (is_builder) return root_scene;
+
+    SceneData s;
+    parse_scene_packet(packet, s);
+    return s;
+}
+
+// Broadcasts raw frames from the display root to all world ranks; only the
+// builder consumes them (everyone else discards). Called every frame while a
+// remote builder exists so all ranks stay in collective lockstep.
+static std::vector<uint8_t> broadcast_frames(ClusterContext& cluster,
+                                             const std::vector<uint8_t>& root_packet) {
+    return bcast_packet(cluster, root_packet,
+                        cluster.display_root_rank, cluster.is_display_root());
 }
 
 static VizFrame make_fake_viz(int n_tokens) {
@@ -438,21 +567,31 @@ struct SceneBasis {
     float minv[3] = { 0.0f, 0.0f, 0.0f };
     float maxv[3] = { 0.0f, 0.0f, 0.0f };
     bool valid = false;
+    bool pca_pending = false;
 };
+
+static int max_tokens() {
+    if (const char* s = std::getenv("VIZ_MAX_TOKENS")) {
+        const int v = std::atoi(s);
+        if (v > 0) return v;
+    }
+    return 600;
+}
 
 static void build_scene(const VizFrame& viz,
                         std::vector<float>& rgba,
                         std::vector<uint32_t>& edges,
                         SceneBasis& basis,
                         bool recompute_pca,
-                        bool verbose) {
+                        bool verbose,
+                        int max_tokens) {
     rgba.clear();
     edges.clear();
 
-    const int n_tokens = (int)viz.token_count();
-    const int n_dim    = viz.n_embd;
+    int n_tokens = (int)viz.token_count();
+    const int n_dim = viz.n_embd;
     if (n_tokens <= 0 || n_dim <= 0) {
-        if (recompute_pca) basis = SceneBasis{};
+        if (recompute_pca) basis.pca_pending = true;
         return;
     }
 
@@ -470,36 +609,31 @@ static void build_scene(const VizFrame& viz,
         }
     }
 
+    // Sliding window: drop the oldest tokens so the O(n^2) kNN/PCA work and
+    // the scene broadcast stay bounded.
+    if (n_tokens > max_tokens) {
+        const int drop = n_tokens - max_tokens;
+        X.erase(X.begin(), X.begin() + (size_t)drop * (size_t)n_dim);
+        times.erase(times.begin(), times.begin() + (size_t)drop);
+        n_tokens = max_tokens;
+    }
+
     build_knn_edges(X, n_tokens, n_dim, 4, edges);
 
-    if (recompute_pca || !basis.valid) {
+    if (recompute_pca) basis.pca_pending = true;
+
+    // Wait for a populated window before fitting a new basis, otherwise a
+    // reset that lands mid-stream locks in a basis from only a few tokens.
+    const int min_pca_tokens = std::min(64, std::max(3, max_tokens));
+    if ((basis.pca_pending || !basis.valid) && n_tokens >= min_pca_tokens) {
         Pca3Result pca;
         const bool have_pca = pca3_projection(X, n_tokens, n_dim, pca);
-        basis = SceneBasis{};
 
         if (have_pca) {
+            basis = SceneBasis{};
             basis.mean  = pca.mean;
             basis.basis = pca.basis;
             basis.valid = true;
-            for (int d = 0; d < 3; ++d) {
-                basis.minv[d] = 1e30f;
-                basis.maxv[d] = -1e30f;
-                for (int i = 0; i < n_tokens; ++i) {
-                    const float value = pca.scores[(size_t)i*3 + d];
-                    basis.minv[d] = std::min(basis.minv[d], value);
-                    basis.maxv[d] = std::max(basis.maxv[d], value);
-                }
-            }
-        } else {
-            for (int d = 0; d < 3; ++d) {
-                basis.minv[d] = 1e30f;
-                basis.maxv[d] = -1e30f;
-                for (int i = 0; i < n_tokens; ++i) {
-                    const float value = X[(size_t)i*n_dim + d];
-                    basis.minv[d] = std::min(basis.minv[d], value);
-                    basis.maxv[d] = std::max(basis.maxv[d], value);
-                }
-            }
         }
 
         if (verbose) {
@@ -518,6 +652,17 @@ static void build_scene(const VizFrame& viz,
         }
     }
 
+    // Keep the axes from the last PCA solve, but follow the current window's
+    // mean and extent so new tokens do not drift into one side of the box.
+    if (basis.valid) {
+        std::fill(basis.mean.begin(), basis.mean.end(), 0.0f);
+        for (int i = 0; i < n_tokens; ++i) {
+            const float* v = &X[(size_t)i * (size_t)n_dim];
+            for (int k = 0; k < n_dim; ++k) basis.mean[(size_t)k] += v[k];
+        }
+        for (int k = 0; k < n_dim; ++k) basis.mean[(size_t)k] /= (float)n_tokens;
+    }
+
     auto value_at = [&](int i, int d) -> float {
         if (!basis.valid) return X[(size_t)i*n_dim + d];
         const float* v = &X[(size_t)i*n_dim];
@@ -529,15 +674,34 @@ static void build_scene(const VizFrame& viz,
         return (float)s;
     };
 
+    std::vector<float> scores((size_t)n_tokens * 3);
+    for (int i = 0; i < n_tokens; ++i) {
+        for (int d = 0; d < 3; ++d) {
+            scores[(size_t)i*3 + d] = value_at(i, d);
+        }
+    }
+
+    std::vector<float> col((size_t)n_tokens);
+    for (int d = 0; d < 3; ++d) {
+        for (int i = 0; i < n_tokens; ++i) col[(size_t)i] = scores[(size_t)i*3 + d];
+        const size_t lo = (size_t)std::floor(0.01f * (float)(n_tokens - 1));
+        const size_t hi = (size_t)std::ceil (0.99f * (float)(n_tokens - 1));
+        std::nth_element(col.begin(), col.begin() + lo, col.end());
+        basis.minv[d] = col[lo];
+        std::nth_element(col.begin(), col.begin() + hi, col.end());
+        basis.maxv[d] = col[hi];
+    }
+
     const float rt = (max_pos > 0) ? (float)max_pos : 1.0f;
 
     rgba.reserve((size_t)n_tokens * 4);
     for (int i = 0; i < n_tokens; ++i) {
         for (int d = 0; d < 3; ++d) {
-            const float value = value_at(i, d);
+            const float value = scores[(size_t)i*3 + d];
             const float range = (basis.maxv[d] > basis.minv[d])
                 ? (basis.maxv[d] - basis.minv[d]) : 1.0f;
-            rgba.push_back(((value - basis.minv[d]) / range) * 2.0f - 1.0f);
+            const float normalized = ((value - basis.minv[d]) / range) * 2.0f - 1.0f;
+            rgba.push_back(std::max(-1.0f, std::min(1.0f, normalized)));
         }
         rgba.push_back(times[(size_t)i] / rt);
     }
@@ -545,15 +709,12 @@ static void build_scene(const VizFrame& viz,
 
 static int run_display(ClusterContext& cluster) {
         signal(SIGPIPE, SIG_IGN);
+        signal(SIGINT, handle_sigint);
 
         const char* local_wall_env = std::getenv("VIZ_LOCAL_WALL");
         const bool local_wall_mode = local_wall_env && std::atoi(local_wall_env) != 0;
 
         std::string window_title = "video wall";
-        if (local_wall_mode) {
-            window_title = "dialog [" + std::to_string(cluster.tile_col()) + "," +
-                           std::to_string(cluster.tile_row()) + "]";
-        }
 
         WindowManager wm(cluster.tile_width, cluster.tile_height,
                          window_title.c_str(), /*fullscreen*/ false);
@@ -566,6 +727,45 @@ static int run_display(ClusterContext& cluster) {
             std::cerr << "Failed to initialise GLAD\n";
             return -1;
         }
+        glEnable(GL_MULTISAMPLE);
+
+        const char* tile_env_w = std::getenv("VIZ_TILE_W");
+        const char* tile_env_h = std::getenv("VIZ_TILE_H");
+        if (!(tile_env_w && tile_env_h) &&
+            cluster.grid_cols == 1 && cluster.grid_rows == 1) {
+            GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+            const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+            if (mode) {
+                int before_fw = 0, before_fh = 0;
+                glfwGetFramebufferSize(window, &before_fw, &before_fh);
+                glfwSetWindowMonitor(window, monitor, 0, 0,
+                                     mode->width, mode->height, mode->refreshRate);
+                for (int i = 0; i < 100; ++i) {
+                    glfwWaitEventsTimeout(0.005);
+                    int fw = 0, fh = 0;
+                    glfwGetFramebufferSize(window, &fw, &fh);
+                    if (fw != before_fw || fh != before_fh) break;
+                }
+                int fw = 0, fh = 0;
+                glfwGetFramebufferSize(window, &fw, &fh);
+                if (fw > 0 && fh > 0) {
+                    cluster.tile_width = fw;
+                    cluster.tile_height = fh;
+                    cluster.global_width = fw;
+                    cluster.global_height = fh;
+                }
+            }
+        }
+
+        // UI font scale must be set BEFORE the default font is built
+        // (ImGui_ImplOpenGL3_Init builds it), or the bitmap-vs-vector heuristic
+        // changes between init and the first frame and trips an assertion.
+        float ui_font_scale = 2.0f;
+        float ui_test_scale = 2.0f;
+        if (const char* s = std::getenv("VIZ_UI_SCALE")) {
+            const float v = std::atof(s);
+            if (v > 0.0f) ui_test_scale = v;
+        }
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -573,6 +773,8 @@ static int run_display(ClusterContext& cluster) {
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.IniFilename = nullptr;
         ImGui::StyleColorsDark();
+        ImGui::GetStyle().ScaleAllSizes(ui_test_scale);
+        ImGui::GetStyle().FontScaleMain = ui_font_scale * ui_test_scale;
         if (!ImGui_ImplGlfw_InitForOpenGL(window, true) ||
             !ImGui_ImplOpenGL3_Init("#version 330")) {
             std::cerr << "Failed to initialise Dear ImGui\n";
@@ -613,17 +815,19 @@ static int run_display(ClusterContext& cluster) {
         const bool replay = (std::getenv("VIZ_REPLAY") != nullptr);
         const bool fake_tokens = (std::getenv("VIZ_FAKE_TOKENS") != nullptr);
         const char* bounds_env = std::getenv("VIZ_SHOW_BOUNDS");
-        const bool show_bounds = bounds_env && std::atoi(bounds_env) != 0;
+        const bool show_bounds = !bounds_env || std::atoi(bounds_env) != 0;
 
         VizParams viz_params;
         viz_params.show_bounds = show_bounds ? 1 : 0;
-        viz_params.reveal_seconds = 2.0f;
+        viz_params.reveal_seconds = 2.5f;
 
         NeuronStream stream;
-        if (display_root && !fake_tokens) stream.open("resid_l8.bin");
+        if (display_root && !fake_tokens) {
+            stream.open("resid_l8.bin");
+            if (!replay) stream.ignore_existing();
+        }
 
         VizFrame viz;
-        bool stream_reset = false;
 
         if (fake_tokens) {
             if (display_root) {
@@ -637,7 +841,8 @@ static int run_display(ClusterContext& cluster) {
                           << " waiting for fake stream from display rank 0\n";
             }
         } else if (display_root) {
-            stream.poll(viz, stream_reset);
+            bool reset_ignored = false;
+            stream.poll(viz, reset_ignored);
 
             if (stream.header_ready) {
                 std::cout << "Streaming " << (viz.kind == 1 ? "tok_embd" : "residual")
@@ -657,12 +862,9 @@ static int run_display(ClusterContext& cluster) {
         std::vector<float> rgba;
         std::vector<uint32_t> edges;
         SceneBasis basis;
-        build_scene(viz, rgba, edges, basis, true, true);
 
         Renderer renderer;
-        if (!renderer.init(
-                           "shaders/fullscreen.vert",
-                           "shaders/background.frag")) {
+        if (!renderer.initQuad()) {
             return -1;
         }
         if (!renderer.initTokenPass(
@@ -699,6 +901,7 @@ static int run_display(ClusterContext& cluster) {
         int prompt_write_fd = -1;
         pid_t gpt2_pid = -1;
         if (!fake_tokens && display_root && std::getenv("VIZ_NO_GPT2") == nullptr) {
+            const bool backend_log = g_verbose || std::getenv("VIZ_BACKEND_LOG") != nullptr;
             int prompt_pipe[2] = { -1, -1 };
             if (pipe(prompt_pipe) != 0) {
                 std::cerr << "Failed to create prompt pipe\n";
@@ -708,6 +911,15 @@ static int run_display(ClusterContext& cluster) {
                     close(prompt_pipe[1]);
                     if (dup2(prompt_pipe[0], STDIN_FILENO) < 0) _exit(127);
                     close(prompt_pipe[0]);
+
+                    if (!backend_log) {
+                        const int devnull = open("/dev/null", O_WRONLY);
+                        if (devnull >= 0) {
+                            dup2(devnull, STDOUT_FILENO);
+                            dup2(devnull, STDERR_FILENO);
+                            close(devnull);
+                        }
+                    }
 
                     if (chdir("neurons/ggml") != 0) {
                         std::cerr << "gpt2 child: cannot chdir to neurons/ggml\n";
@@ -723,7 +935,9 @@ static int run_display(ClusterContext& cluster) {
                     close(prompt_pipe[0]);
                     prompt_write_fd = prompt_pipe[1];
                     std::cout << "Spawned gpt-2-backend pid " << gpt2_pid
-                              << "; type prompts in the ImGui box\n";
+                              << "; type prompts in the ImGui box"
+                              << (backend_log ? "" : " (set VIZ_BACKEND_LOG=1 to show its output)")
+                              << '\n';
                 } else {
                     close(prompt_pipe[0]);
                     close(prompt_pipe[1]);
@@ -732,7 +946,6 @@ static int run_display(ClusterContext& cluster) {
             }
         }
 
-        char prompt_buf[512] = "";
         std::vector<std::string> prompt_log;
 
         auto submit_prompt = [&](const std::string& text) -> bool {
@@ -756,233 +969,265 @@ static int run_display(ClusterContext& cluster) {
             return true;
         };
 
-        bool terminal_reader = false;
-        bool terminal_raw = false;
-        int terminal_flags = -1;
-        int esc_state = 0;
-        struct termios terminal_saved {};
-
+        // Terminal prompt input reads stdin as a plain byte stream (no TTY or
+        // raw-mode tricks) so it works over SSH + MPI stdin forwarding, where
+        // rank 0's stdin is a pipe rather than a TTY.
+        std::string line_buf;
         if (display_root && prompt_write_fd >= 0) {
-            if (isatty(STDIN_FILENO)) {
-                if (tcgetattr(STDIN_FILENO, &terminal_saved) == 0) {
-                    struct termios raw = terminal_saved;
-                    raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
-                    raw.c_iflag &= ~(IXON | ICRNL);
-                    raw.c_cc[VMIN]  = 0;
-                    raw.c_cc[VTIME] = 0;
-
-                    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
-                        terminal_raw = true;
-                        terminal_reader = true;
-                        terminal_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-                        if (terminal_flags != -1) {
-                            fcntl(STDIN_FILENO, F_SETFL, terminal_flags | O_NONBLOCK);
-                        }
-                        std::cerr << "Terminal live input enabled: type in the terminal or ImGui.\n";
-                    }
-                }
-            } else {
-                std::cerr << "Terminal stdin is not a TTY; use the ImGui prompt box.\n";
+            if (g_verbose) {
+                std::cerr << "Terminal prompt input enabled: type a line, Enter to submit.\n";
             }
+            show_input_prompt();
         }
 
         //auto now = std::chrono::steady_clock::now().time_since_epoch();
         //float t = std::chrono::duration<float>(now).count();
         const float start_time = (float)glfwGetTime();
 
-        bool  stream_dirty = false;
-        size_t broadcast_cursor = 0;
-        float last_rebuild = -1.0f;
-        float reveal_start = 0.0f;
-        float last_replay = -1.0f;
+        bool   stream_dirty = true;   // first frame always broadcasts the scene
+        bool   pending_reset = false;
+        size_t frame_cursor = 0;      // frames already forwarded to the builder
+        float  last_rebuild = -1.0f;
+        float  reveal_start = 0.0f;
+        float  last_replay = -1.0f;
 
-        int running = 1;
-        while (running) {
-            running = !wm.shouldClose(); 
-            // display process knows window liftime, so it tells compute process when to die 
-            int flag = running; 
-            cluster.broadcast_int(flag, 0);
-            if (!flag) break; 
+        while (true) {
+            if (g_sigint) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+                g_sigint = 0;
+            }
+            // Any display closing its window stops the whole wall: every rank
+            // reports its local "still running" state and the world-wide MIN is
+            // the shared answer (compute ranks always report true).
+            if (!cluster.all_true(!wm.shouldClose())) break; 
 
             wm.pollEvents();
+
+            int curFbW = 0, curFbH = 0;
+            glfwGetFramebufferSize(window, &curFbW, &curFbH);
+            if (curFbW > 0 && curFbH > 0 &&
+                (curFbW != fbWidth || curFbH != fbHeight)) {
+                fbWidth = curFbW;
+                fbHeight = curFbH;
+                renderer.setWindowSize(curFbW, curFbH);
+            }
+
             glClear(GL_COLOR_BUFFER_BIT);
 
             const float t = (float)glfwGetTime() - start_time;
 
+            {
+                std::vector<uint8_t> prompt_packet;
+                if (display_root) prompt_packet = make_prompt_log_packet(prompt_log);
+                int32_t prompt_size = (int32_t)prompt_packet.size();
+                cluster.broadcast_bytes(&prompt_size, sizeof(prompt_size), 0);
+                if (prompt_size > 0 && prompt_size <= (1 << 26)) {
+                    std::vector<uint8_t> recv((size_t)prompt_size);
+                    if (display_root) {
+                        std::memcpy(recv.data(), prompt_packet.data(), (size_t)prompt_size);
+                    }
+                    cluster.broadcast_bytes(recv.data(), prompt_size, 0);
+                    if (!display_root) apply_prompt_log_packet(recv, prompt_log);
+                } else if (!display_root) {
+                    prompt_log.clear();
+                }
+            }
+
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
+            const ImVec2 ds = ImGui::GetIO().DisplaySize;
+            const float wall_w = (tile.grid_cols == 1) ? ds.x : (float)tile.global_width;
+            const float wall_h = (tile.grid_rows == 1) ? ds.y : (float)tile.global_height;
             ImGui::NewFrame();
+            ImGui::GetStyle().FontScaleMain = ui_font_scale * ui_test_scale;
 
-            if (display_root && prompt_write_fd >= 0) {
-                ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
-                ImGui::SetNextWindowSize(ImVec2(380.0f, 260.0f), ImGuiCond_FirstUseEver);
-                ImGui::Begin("Prompt");
-                ImGui::BeginChild("prompt_log", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), true);
-                for (const std::string& p : prompt_log) {
-                    ImGui::TextWrapped("> %s", p.c_str());
+            if (tile.tile_width > 0) {
+                const ImVec4 panel_bg(252.0f / 255.0f, 252.0f / 255.0f, 252.0f / 255.0f, 1.0f);
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, panel_bg);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, panel_bg);
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.86f, 0.86f, 0.86f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.12f, 0.12f, 0.12f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.93f, 0.93f, 0.93f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.88f, 0.88f, 0.88f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.84f, 0.84f, 0.84f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.90f, 0.90f, 0.90f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.84f, 0.84f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.78f, 0.78f, 0.78f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, panel_bg);
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.80f, 0.80f, 0.80f, 1.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+
+                const float ui_margin = 12.0f * ui_test_scale;
+                const float ui_right_margin = 36.0f * ui_test_scale;
+                const float ui_w = std::min(570.0f * ui_test_scale, std::max(0.0f, wall_w - ui_margin - ui_right_margin));
+                const float ui_h = std::max(0.0f, wall_h - 2.0f * ui_margin);
+                const float ui_x = std::max(ui_margin, wall_w - ui_w - ui_right_margin);
+                const float ui_y = ui_margin;
+
+                ImGui::SetNextWindowPos(ImVec2(ui_x - (float)tile.offset_x,
+                                               ui_y - (float)tile.offset_y), ImGuiCond_Always);
+                ImGui::SetNextWindowSize(ImVec2(ui_w, ui_h), ImGuiCond_Always);
+                ImGuiWindowFlags prompt_flags =
+                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                    ImGuiWindowFlags_NoSavedSettings;
+                if (!display_root) prompt_flags |= ImGuiWindowFlags_NoInputs;
+                ImGui::Begin("Prompt", nullptr, prompt_flags);
+
+                const float input_h = 42.0f * ui_test_scale;
+                const float input_gap = 10.0f * ui_test_scale;
+                ImGui::BeginChild("prompt_log", ImVec2(0, -(input_h + input_gap)),
+                                    0, ImGuiWindowFlags_NoScrollbar);
+                const float pad  = 9.0f * ui_test_scale;
+                const float gap  = 48.0f * ui_test_scale;
+                const float tail = 7.0f * ui_test_scale;
+                const float rounding = 12.0f * ui_test_scale;
+                const float shadow = 2.0f * ui_test_scale;
+                const ImU32 bubble_col = IM_COL32(0, 122, 255, 255);
+                const ImU32 bubble_text = IM_COL32(255, 255, 255, 255);
+                const float max_w = ImGui::GetContentRegionAvail().x * 0.78f;
+                ImDrawList* draw = ImGui::GetWindowDrawList();
+                for (const std::string& msg : prompt_log) {
+                    const float wrap_w = max_w - 2.0f * pad;
+                    const ImVec2 text_sz = ImGui::CalcTextSize(msg.c_str(), nullptr, false, wrap_w);
+                    const float bw = std::min(max_w, text_sz.x + 2.0f * pad);
+                    const float bh = text_sz.y + 2.0f * pad;
+                    const ImVec2 cur = ImGui::GetCursorScreenPos();
+                    const float avail_w = ImGui::GetContentRegionAvail().x;
+                    const ImVec2 p1(cur.x + avail_w, cur.y + bh);
+                    const ImVec2 p0(p1.x - bw, cur.y);
+
+                    draw->AddRectFilled(ImVec2(p0.x, p0.y + shadow), ImVec2(p1.x, p1.y + shadow),
+                                        IM_COL32(0, 0, 0, 16), rounding);
+                    draw->AddRectFilled(p0, p1, bubble_col, rounding);
+                    draw->AddTriangleFilled(ImVec2(p1.x - 18.0f * ui_test_scale, p1.y - 1.0f),
+                                            ImVec2(p1.x - 6.0f * ui_test_scale, p1.y - 1.0f),
+                                            ImVec2(p1.x - 3.0f * ui_test_scale, p1.y + tail),
+                                            bubble_col);
+                    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                                  ImVec2(p0.x + pad, p0.y + pad),
+                                  bubble_text,
+                                  msg.c_str(), nullptr, wrap_w);
+                    ImGui::Dummy(ImVec2(avail_w, bh + tail + gap));
                 }
+                ImGui::SetScrollHereY(1.0f);
                 ImGui::EndChild();
 
-                bool enter = ImGui::InputTextWithHint("##prompt", "Type a prompt...",
-                                                       prompt_buf, IM_ARRAYSIZE(prompt_buf),
-                                                       ImGuiInputTextFlags_EnterReturnsTrue);
-                ImGui::SameLine();
-                bool send = ImGui::Button("Send");
-                if ((enter || send) && prompt_buf[0] != '\0') {
-                    if (submit_prompt(prompt_buf)) {
-                        prompt_buf[0] = '\0';
-                    }
+                {
+                    ImDrawList* panel_draw = ImGui::GetWindowDrawList();
+                    const ImVec2 cur = ImGui::GetCursorScreenPos();
+                    const float avail_w = ImGui::GetContentRegionAvail().x;
+                    const ImVec2 p1(cur.x + avail_w, cur.y + input_h);
+                    const ImVec2 p0(p1.x - max_w, cur.y);
+                    panel_draw->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 255), input_h * 0.5f);
+                    panel_draw->AddRect(p0, p1, IM_COL32(190, 190, 190, 255),
+                                        input_h * 0.5f, 0, 1.5f * ui_test_scale);
+                    panel_draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                                  ImVec2(p0.x + pad, p0.y + (input_h - ImGui::GetFontSize()) * 0.5f),
+                                  IM_COL32(140, 140, 140, 255),
+                                  "Type a prompt...");
                 }
+
                 ImGui::End();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(12);
             }
 
-            if (display_root) {
-                ImGui::SetNextWindowPos(ImVec2(400.0f, 10.0f), ImGuiCond_FirstUseEver);
-                ImGui::Begin("Visual parameters");
+            // Read terminal prompts from stdin. Works whether stdin is a TTY
+            // or a pipe (SSH + mpiexec forwarding). Lines are submitted on
+            // newline; the SSH terminal handles editing/echo locally.
+            if (display_root && prompt_write_fd >= 0) {
+                unsigned char buf[256];
+                struct pollfd pfd;
+                pfd.fd = STDIN_FILENO;
+                pfd.events = POLLIN;
 
-                ImGui::Text("rank %d  tile (%d,%d)", cluster.rank, tile.tile_col, tile.tile_row);
-                ImGui::Separator();
-                ImGui::SliderFloat("Point size",       &viz_params.point_size,      0.0f, 30.0f);
-                ImGui::SliderFloat("Token opacity",    &viz_params.token_opacity,   0.0f, 1.0f);
-                ImGui::Separator();
-                ImGui::SliderFloat("Path thick",       &viz_params.path_thick,      0.0f, 20.0f);
-                ImGui::SliderFloat("Path thin",        &viz_params.path_thin,       0.0f, 10.0f);
-                ImGui::SliderFloat("Path curvature",   &viz_params.path_curvature,  0.0f, 1.5f);
-                ImGui::SliderFloat("Path opacity",     &viz_params.path_opacity,    0.0f, 1.0f);
-                ImGui::SliderFloat("Path head glow",   &viz_params.path_head,       0.0f, 2.0f);
-                ImGui::SliderFloat("Path fade",        &viz_params.path_fade,       0.0f, 0.2f);
-                ImGui::Separator();
-                ImGui::SliderFloat("Reveal seconds",   &viz_params.reveal_seconds,  0.1f, 30.0f);
-                ImGui::SliderFloat("Feedback decay",   &viz_params.feedback_decay,  0.0f, 0.995f);
-                ImGui::SliderFloat("Post blur",        &viz_params.blur_radius,     0.0f, 12.0f);
-                ImGui::SliderFloat("Chromatic offset", &viz_params.chroma,          0.0f, 30.0f);
-                ImGui::Separator();
-                ImGui::SliderFloat("Scene zoom",       &viz_params.scene_zoom,      0.1f, 4.0f);
-                ImGui::SliderFloat("Scene pan X",      &viz_params.scene_pan_x,    -0.5f, 0.5f);
-                ImGui::SliderFloat("Scene pan Y",      &viz_params.scene_pan_y,    -0.5f, 0.5f);
-                bool bounds = viz_params.show_bounds != 0;
-                if (ImGui::Checkbox("Show bounds", &bounds)) {
-                    viz_params.show_bounds = bounds ? 1 : 0;
-                }
-                if (ImGui::Button("Reset parameters")) {
-                    viz_params = VizParams{};
-                }
-                ImGui::End();
-            }
+                while (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                    const ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+                    if (n <= 0) break;   // 0 = EOF, -1 = error
 
-            if (terminal_reader) {
-                if (prompt_write_fd < 0) {
-                    terminal_reader = false;
-                } else {
-                    unsigned char buf[256];
-                    for (;;) {
-                        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-                        if (n <= 0) {
-                            if (n == 0) terminal_reader = false;
-                            break;
+                    for (ssize_t i = 0; i < n; ++i) {
+                        const char c = (char)buf[i];
+                        if (c == '\n' || c == '\r') {
+                            if (!line_buf.empty()) {
+                                submit_prompt(line_buf);
+                                line_buf.clear();
+                            }
+                            show_input_prompt();
+                        } else if (line_buf.size() < 512) {
+                            line_buf.push_back(c);
                         }
-
-                        for (ssize_t i = 0; i < n; ++i) {
-                            const unsigned char ch = buf[i];
-                            if (esc_state == 1) {
-                                esc_state = (ch == '[') ? 2 : 0;
-                                continue;
-                            }
-                            if (esc_state == 2) {
-                                if (ch >= 0x40 && ch <= 0x7e) esc_state = 0;
-                                continue;
-                            }
-
-                            if (ch == 0x1b) {
-                                esc_state = 1;
-                            } else if (ch == '\r' || ch == '\n') {
-                                write(STDOUT_FILENO, "\r\n", 2);
-                                if (prompt_buf[0] != '\0') {
-                                    if (submit_prompt(prompt_buf)) prompt_buf[0] = '\0';
-                                }
-                            } else if (ch == 0x7f || ch == 0x08) {
-                                size_t len = std::strlen(prompt_buf);
-                                if (len > 0) {
-                                    size_t i2 = len - 1;
-                                    while (i2 > 0 && (static_cast<unsigned char>(prompt_buf[i2]) & 0xC0) == 0x80) --i2;
-                                    prompt_buf[i2] = '\0';
-                                    write(STDOUT_FILENO, "\b \b", 3);
-                                }
-                            } else if (ch == 0x03) {
-                                write(STDOUT_FILENO, "^C\r\n", 4);
-                                glfwSetWindowShouldClose(window, GLFW_TRUE);
-                                terminal_reader = false;
-                                break;
-                            } else if (ch == 0x04) {
-                                if (prompt_buf[0] == '\0') {
-                                    glfwSetWindowShouldClose(window, GLFW_TRUE);
-                                    terminal_reader = false;
-                                    break;
-                                }
-                            } else if (ch >= 0x20) {
-                                size_t len = std::strlen(prompt_buf);
-                                if (len + 1 < sizeof(prompt_buf)) {
-                                    prompt_buf[len] = (char)ch;
-                                    prompt_buf[len + 1] = '\0';
-                                    write(STDOUT_FILENO, &ch, 1);
-                                }
-                            }
-                        }
-                        if (!terminal_reader) break;
                     }
-                    if (prompt_write_fd < 0) terminal_reader = false;
                 }
             }
 
             cluster.broadcast_bytes(&viz_params, (int)sizeof(viz_params), 0);
             renderer.setParams(viz_params);
 
-            std::vector<uint8_t> root_packet;
-            int added = 0;
-            bool reset = false;
+            // 1. Display root reads the stream. If there is a remote compute
+            //    builder it forwards raw frames over the world; otherwise it
+            //    builds the scene itself (fallback).
+            bool scene_reset = false;
+            bool scene_changed = false;
+            std::vector<uint8_t> frame_packet;
 
-            if (fake_tokens) {
-                if (display_root && broadcast_cursor < viz.frames.size() && viz.n_embd > 0) {
-                    root_packet = make_frame_packet(viz, broadcast_cursor, true);
-                    broadcast_cursor = viz.frames.size();
-                }
-                const std::vector<uint8_t> packet = broadcast_frame_packet(cluster, root_packet);
-                if (!display_root && !packet.empty()) {
-                    added = apply_frame_packet(packet, viz, reset);
-                }
-            } else {
-                if (display_root) {
+            if (display_root) {
+                bool reset = false;
+                int added = 0;
+                if (!fake_tokens) {
                     if (replay && stream.at_end() && (t - last_replay > 1.5f)) {
                         stream.rewind();
                         last_replay = t;
                     }
                     added = stream.poll(viz, reset);
-                    if (reset) broadcast_cursor = 0;
-                    if (stream.header_ready) {
-                        root_packet = make_frame_packet(viz, broadcast_cursor, reset);
-                        broadcast_cursor = viz.frames.size();
-                    }
                 }
 
-                const std::vector<uint8_t> packet = broadcast_frame_packet(cluster, root_packet);
-                if (!display_root) {
-                    added = apply_frame_packet(packet, viz, reset);
+                if (cluster.has_remote_builder()) {
+                    if (reset || added > 0 || (fake_tokens && frame_cursor < viz.frames.size())) {
+                        if (reset) frame_cursor = 0;
+                        frame_packet = make_frame_packet(viz, frame_cursor, reset);
+                        frame_cursor = viz.frames.size();
+                    }
+                } else {
+                    if (reset) pending_reset = true;
+                    if (reset || added > 0) stream_dirty = true;
+                    if (stream_dirty && (t - last_rebuild > 0.25f)) {
+                        build_scene(viz, rgba, edges, basis, pending_reset, false, max_tokens());
+                        scene_reset = pending_reset;
+                        scene_changed = true;
+                        pending_reset = false;
+                        stream_dirty = false;
+                        last_rebuild = t;
+                    }
                 }
             }
 
-            stream_reset = reset;
-            if (stream_reset || added > 0) stream_dirty = true;
-            if (stream_dirty && (t - last_rebuild > 0.25f)) {
-                build_scene(viz, rgba, edges, basis, stream_reset, false);
-                renderer.uploadTokens(rgba);
-                renderer.uploadEdges(edges);
-                if (stream_reset) {
+            // Frame broadcast: every rank participates when a remote builder
+            // exists (root = display root; only the builder consumes).
+            if (cluster.has_remote_builder()) {
+                const std::vector<uint8_t> frames = broadcast_frames(cluster, frame_packet);
+                (void)frames;   // displays never consume raw frames
+            }
+
+            // 2. Share the scene with every world rank (root = builder).
+            {
+                SceneData sd;
+                sd.reset   = scene_reset;
+                sd.changed = scene_changed;
+                sd.rgba    = rgba;
+                sd.edges   = edges;
+                SceneData scene = distribute_scene(cluster, sd, cluster.is_builder());
+
+                if (scene.changed) {
+                    rgba  = std::move(scene.rgba);
+                    edges = std::move(scene.edges);
+                    renderer.uploadTokens(rgba);
+                    renderer.uploadEdges(edges);
+                }
+                if (scene.reset) {
                     renderer.clearHistory();
                     reveal_start = t;
                 }
-                stream_reset = false;
-                stream_dirty = false;
-                last_rebuild = t;
             }
 
             renderer.setCamera(t, (float)tile.global_width / (float)tile.global_height);
@@ -993,14 +1238,6 @@ static int run_display(ClusterContext& cluster) {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
             wm.swapBuffers();
-        }
-
-        if (terminal_raw) {
-            tcsetattr(STDIN_FILENO, TCSANOW, &terminal_saved);
-            terminal_raw = false;
-        }
-        if (terminal_flags != -1) {
-            fcntl(STDIN_FILENO, F_SETFL, terminal_flags);
         }
 
         if (prompt_write_fd >= 0) {
@@ -1026,11 +1263,61 @@ static int run_display(ClusterContext& cluster) {
 
 }
 
+static int run_builder(ClusterContext& cluster) {
+    VizFrame viz;
+    SceneBasis basis;
+    std::vector<float> rgba;
+    std::vector<uint32_t> edges;
+    bool stream_dirty = false;
+    bool pending_reset = false;
+    float last_rebuild = -1.0f;
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    while (cluster.all_true(true)) {
+        // Receive raw frames broadcast by the display root.
+        const std::vector<uint8_t> pkt = broadcast_frames(cluster, {});
+        if (!pkt.empty()) {
+            bool reset = false;
+            const int added = apply_frame_packet(pkt, viz, reset);
+            if (reset) pending_reset = true;
+            if (reset || added > 0) stream_dirty = true;
+        }
+
+        const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
+
+        bool scene_reset = false;
+        bool scene_changed = false;
+        if (stream_dirty && (t - last_rebuild > 0.25f)) {
+            build_scene(viz, rgba, edges, basis, pending_reset, false, max_tokens());
+            scene_reset = pending_reset;
+            scene_changed = true;
+            pending_reset = false;
+            stream_dirty = false;
+            last_rebuild = t;
+        }
+
+        SceneData sd;
+        sd.reset = scene_reset;
+        sd.changed = scene_changed;
+        sd.rgba = rgba;
+        sd.edges = edges;
+        (void)distribute_scene(cluster, sd, true);
+    }
+    return 0;
+}
+
 static int run_compute(ClusterContext& cluster){
-  int running = 1;
-  while (running) {
-    cluster.broadcast_int(running, 0);
-    if (!running) break;
-  }
-  return 0;
+    if (cluster.is_builder()) return run_builder(cluster);
+
+    // Non-builder compute ranks just keep the world collectives in step with
+    // the displays, discarding both the frames and the scene.
+    while (cluster.all_true(true)) {
+        if (cluster.has_remote_builder()) {
+            (void)broadcast_frames(cluster, {});
+        }
+        SceneData dummy;
+        (void)distribute_scene(cluster, dummy, false);
+    }
+    return 0;
 }

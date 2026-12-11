@@ -1,12 +1,9 @@
 #pragma once
-#include <vector>
-#include <cstdint>
 #ifdef USE_MPI
   #include <mpi.h>
 #endif
 
 enum class Role { Display, Compute };
-enum class Group { World, Display, Compute };
 
 struct ClusterContext {
     int rank         = 0;
@@ -22,14 +19,16 @@ struct ClusterContext {
 
     Role role       = Role::Compute;
     int  local_rank = 0;
-    int  local_size = 1;
 
-    int node_display_rank = 0;
-    const std::vector<int>& peers_on_my_node() const {return peers_;}
+    int display_root_rank = 0;   // world rank of display rank 0
+    int builder_rank      = 0;   // world rank that builds the scene
+
+    bool is_display_root()    const { return rank == display_root_rank; }
+    bool is_builder()         const { return rank == builder_rank; }
+    bool has_remote_builder() const { return builder_rank != display_root_rank; }
 
 #ifdef USE_MPI
     MPI_Comm display_comm = MPI_COMM_NULL;
-    MPI_Comm compute_comm = MPI_COMM_NULL;
 #endif
 
     static ClusterContext init(int argc, char** argv);
@@ -41,10 +40,7 @@ struct ClusterContext {
 
     void share_tile_dimensions(int local_w, int local_h);
     bool all_true(bool local) const;
-    void broadcast_int(int& v, int root = 0) const;
-    void broadcast_bytes(void* data, int bytes, int root = 0) const;
-    void barrier() const;
+    void broadcast_bytes(void* data, int bytes, int root = 0) const;       // display_comm
+    void broadcast_world_bytes(void* data, int bytes, int root) const;     // MPI_COMM_WORLD
     void finalize() const;
-  private: 
-    std::vector<int> peers_;
 };

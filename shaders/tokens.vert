@@ -17,7 +17,6 @@ flat out float vSeq;
 flat out float vDist;
 
 vec2 tileNDC(vec2 ndc) {
-    ndc *= 2;
     vec2 uv  = ndc * 0.5 + 0.5;
     vec2 uvT = (uv - uTileRect.xy) / uTileRect.zw;
     return uvT * 2.0 - 1.0;

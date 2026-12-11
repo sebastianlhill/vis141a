@@ -3,8 +3,8 @@ set -e
 cd "$(dirname "$0")"
 
 NP="${VIZ_NP:-4}"
-TILE_W="${VIZ_TILE_W:-480}"
-TILE_H="${VIZ_TILE_H:-270}"
+TILE_W="${VIZ_TILE_W:-500}"
+TILE_H="${VIZ_TILE_H:-380}"
 
 export VIZ_LOCAL_WALL=1
 export VIZ_TILE_W="$TILE_W"
@@ -20,11 +20,12 @@ if [ -n "${VIZ_REPLAY:-}" ]; then EXTRA+=(-x VIZ_REPLAY); fi
 if [ -n "${VIZ_FAKE_TOKENS:-}" ]; then EXTRA+=(-x VIZ_FAKE_TOKENS); fi
 if [ -n "${VIZ_FAKE_COUNT:-}" ]; then EXTRA+=(-x VIZ_FAKE_COUNT); fi
 if [ -n "${VIZ_SHOW_BOUNDS:-}" ]; then EXTRA+=(-x VIZ_SHOW_BOUNDS); fi
+if [ -n "${VIZ_UI_SCALE:-}" ]; then EXTRA+=(-x VIZ_UI_SCALE); fi
 
 exec mpiexec -np "$NP" \
-    -x DISPLAY \
-    -x VIZ_LOCAL_WALL \
-    -x VIZ_TILE_W \
-    -x VIZ_TILE_H \
-    "${EXTRA[@]}" \
-    ./program
+  -x DISPLAY \
+  -x VIZ_LOCAL_WALL \
+  -x VIZ_TILE_W \
+  -x VIZ_TILE_H \
+  "${EXTRA[@]}" \
+  ./program

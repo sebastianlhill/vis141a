@@ -64,16 +64,10 @@ static void mat4_look_at(float m[16], const float eye[3], const float center[3],
 }
 
 void Renderer::setCamera(float time_seconds, float aspect) {
-    const float a = time_seconds * 0.00f;
-    const float eye[3] = {
-        3.2f ,
-        0.9f,
-        3.2f,
-        //3.2f * std::cos(a),
-        //0.9f + 0.2f * std::sin(time_seconds * 0.35f),
-        //3.2f * std::sin(a),
-    };
-    const float center[3] = { 0.0f, 0.0f, 0.0f };
+    const float radius = 5.4f;
+    const float angle  = 0.7853982f + time_seconds * 0.05f;   // start at the old eye, ~2 min/rev
+    const float eye[3]    = { radius * std::sin(angle), 0.9f, radius * std::cos(angle) };
+    const float center[3] = { 0.0f, -0.12f, 0.0f };
     const float up[3]     = { 0.0f, 1.0f, 0.0f };
 
     if (aspect <= 0.0f) aspect = 1.0f;
@@ -99,10 +93,7 @@ Renderer::~Renderer() {
     // Call shutdown() explicitly before the window is destroyed.
 }
 
-bool Renderer::init(
-                    const std::string& vert_path,
-                    const std::string& frag_path)
-{
+bool Renderer::initQuad() {
     const float quad_vertices[] = {
         -1.0f, -1.0f,   1.0f, -1.0f,   1.0f, 1.0f,
         -1.0f, -1.0f,   1.0f,  1.0f,  -1.0f, 1.0f,
@@ -116,18 +107,6 @@ bool Renderer::init(
     glEnableVertexAttribArray(0);
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-    shader_program_ = loadShaderProgram(vert_path, frag_path);
-    if (shader_program_ == 0) {
-        std::cerr << "Failed to load shader program\n";
-        return false;
-    }
-    u_tileOffset_ = glGetUniformLocation(shader_program_, "uTileOffset");
-    u_tileSize_   = glGetUniformLocation(shader_program_, "uTileSize");
-    u_globalSize_ = glGetUniformLocation(shader_program_, "uGlobalSize");
-    u_tileIndex_  = glGetUniformLocation(shader_program_, "uTileIndex");
-    u_gridSize_   = glGetUniformLocation(shader_program_, "uGridSize");
-    u_time_       = glGetUniformLocation(shader_program_, "u_time");
     return true;
 }
 
@@ -437,14 +416,8 @@ void Renderer::renderTokens(const TileInfo& tile, float time_seconds) {
     glUseProgram(0);
 }
 
-void Renderer::setRevealSeconds(float seconds) {
-    reveal_seconds_ = seconds;
-    params_.reveal_seconds = seconds;
-}
-
 void Renderer::setParams(const VizParams& params) {
     params_ = params;
-    reveal_seconds_ = params.reveal_seconds;
 }
 
 void Renderer::clearHistory() {
@@ -550,7 +523,7 @@ void Renderer::renderBounds(const TileInfo& tile) {
     float rect[4];
     tile_rect(tile, rect);
     glUniform4f(u_boundsTileRect_, rect[0], rect[1], rect[2], rect[3]);
-    glUniform4f(u_boundsColor_, 0.10f, 1.0f, 0.30f, 0.85f);
+    glUniform4f(u_boundsColor_, 0.0f, 0.0f, 0.0f, 0.25f);
     glUniform1f(u_boundsSceneZoom_, params_.scene_zoom);
     glUniform2f(u_boundsScenePan_,  params_.scene_pan_x, params_.scene_pan_y);
 
@@ -568,7 +541,6 @@ void Renderer::renderBounds(const TileInfo& tile) {
 }
 
 void Renderer::shutdown() {
-    if (shader_program_) glDeleteProgram(shader_program_);
     if (quad_vao_)       glDeleteVertexArrays(1, &quad_vao_);
     if (quad_vbo_)       glDeleteBuffers(1, &quad_vbo_);
     if (token_program_)  glDeleteProgram(token_program_);
@@ -590,7 +562,7 @@ void Renderer::shutdown() {
         if (history_fbo_[i]) glDeleteFramebuffers(1, &history_fbo_[i]);
         if (history_tex_[i]) glDeleteTextures(1, &history_tex_[i]);
     }
-    shader_program_ = quad_vao_ = quad_vbo_ = 0;
+    quad_vao_ = quad_vbo_ = 0;
     token_program_  = token_vao_ = token_buffer_ = token_texture_ = 0;
     path_program_   = path_vao_ = 0;
     edge_buffer_    = edge_texture_ = 0;
@@ -603,20 +575,4 @@ void Renderer::shutdown() {
     token_count_ = 0;
 }
 
-void Renderer::renderFrame(const TileInfo& tile, float time_seconds) {
-    glUseProgram(shader_program_);
-    glUniform2f(u_tileOffset_, (float)tile.offset_x,     (float)tile.offset_y);
-    glUniform2f(u_tileSize_,   (float)tile.tile_width,   (float)tile.tile_height);
-    glUniform2f(u_globalSize_, (float)tile.global_width, (float)tile.global_height);
-    glUniform2f(u_tileIndex_,  (float)tile.tile_col,     (float)tile.tile_row);
-    glUniform2f(u_gridSize_,   (float)tile.grid_cols,    (float)tile.grid_rows);
-    glUniform1f(u_time_,       time_seconds);            // <-- new
-    glBindVertexArray(quad_vao_);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glBindVertexArray(0);
-    glUseProgram(0);
 
-    if (GLenum err = glGetError(); err != GL_NO_ERROR) {
-        std::cerr << "GL error after draw: " << err << '\n';
-    }
-}

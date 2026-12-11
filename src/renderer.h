@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 #include <glad/glad.h>
@@ -9,18 +8,18 @@
 struct VizParams {
     float point_size      = 0.0f;
     float token_opacity   = 1.0f;
-    float path_thick      = 7.0f;
-    float path_thin       = 2.0f;
-    float path_curvature  = 0.18f;
+    float path_thick      = 5.5f;
+    float path_thin       = 2.5f;
+    float path_curvature  = 1.0f;
     float path_opacity    = 0.8f;
     float path_head       = 0.5f;
     float path_fade       = 0.0f;
-    float reveal_seconds  = 2.0f;
-    float feedback_decay  = 0.94f;
+    float reveal_seconds  = 2.5f;
+    float feedback_decay  = 0.0f;
     float blur_radius     = 2.0f;
     float chroma          = 6.0f;
     float scene_zoom      = 1.0f;
-    float scene_pan_x     = 0.0f;
+    float scene_pan_x     = -0.36f;
     float scene_pan_y     = 0.0f;
     int   show_bounds     = 1;
 };
@@ -46,8 +45,8 @@ public:
     Renderer(const Renderer&)            = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    // Requires an active GL context. Loads shaders from the given paths.
-    bool init(const std::string& vert_path, const std::string& frag_path);
+    // Creates the fullscreen quad VAO used by the feedback and post passes.
+    bool initQuad();
     bool initTokenPass(const std::string& vert_path, const std::string& frag_path);
     bool initPathPass(const std::string& vert_path, const std::string& frag_path);
     bool initBoundsPass(const std::string& vert_path, const std::string& frag_path);
@@ -66,17 +65,14 @@ public:
     void renderTokens(const TileInfo& tile, float time_seconds);
     void renderScene(const TileInfo& tile, float time_seconds);
     void renderBounds(const TileInfo& tile);
-    void setRevealSeconds(float seconds);
     void setParams(const VizParams& params);
+    void setWindowSize(int width, int height) { window_w_ = width; window_h_ = height; }
     void clearHistory();
 
     // Must be called while the GL context is still alive.
     void shutdown();
 
-    void renderFrame(const TileInfo& tile, float time_seconds);
-
 private:
-    GLuint shader_program_ = 0;
     GLuint quad_vao_       = 0;
     GLuint quad_vbo_       = 0;
 
@@ -159,14 +155,5 @@ private:
 
     float view_[16]     = {};
     float viewProj_[16] = {};
-    float reveal_seconds_ = 20.0f;
     VizParams params_;
-
-    GLint u_tileOffset_ = -1;
-    GLint u_tileSize_   = -1;
-    GLint u_globalSize_ = -1;
-    GLint u_tileIndex_  = -1;
-    GLint u_gridSize_   = -1;
-
-    GLint u_time_ = glGetUniformLocation(shader_program_, "u_time");
 };

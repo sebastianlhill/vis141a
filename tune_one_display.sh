@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 export VIZ_NP=1
 export VIZ_TILE_W="${VIZ_TILE_W:-1280}"
 export VIZ_TILE_H="${VIZ_TILE_H:-720}"
+export VIZ_UI_SCALE="${VIZ_UI_SCALE:-1}"
 
 # Saved tokens, no model.
 export VIZ_NO_GPT2=1
