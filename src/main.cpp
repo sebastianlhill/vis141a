@@ -733,27 +733,34 @@ static int run_display(ClusterContext& cluster) {
         const char* tile_env_h = std::getenv("VIZ_TILE_H");
         if (!(tile_env_w && tile_env_h) &&
             cluster.grid_cols == 1 && cluster.grid_rows == 1) {
-            GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-            const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
-            if (mode) {
-                int before_fw = 0, before_fh = 0;
-                glfwGetFramebufferSize(window, &before_fw, &before_fh);
-                glfwSetWindowMonitor(window, monitor, 0, 0,
-                                     mode->width, mode->height, mode->refreshRate);
-                for (int i = 0; i < 100; ++i) {
+            if (std::getenv("VIZ_NO_FULLSCREEN")) {
+                glfwMaximizeWindow(window);
+                for (int i = 0; i < 100 && !glfwGetWindowAttrib(window, GLFW_MAXIMIZED); ++i) {
                     glfwWaitEventsTimeout(0.005);
-                    int fw = 0, fh = 0;
-                    glfwGetFramebufferSize(window, &fw, &fh);
-                    if (fw != before_fw || fh != before_fh) break;
                 }
-                int fw = 0, fh = 0;
-                glfwGetFramebufferSize(window, &fw, &fh);
-                if (fw > 0 && fh > 0) {
-                    cluster.tile_width = fw;
-                    cluster.tile_height = fh;
-                    cluster.global_width = fw;
-                    cluster.global_height = fh;
+            } else {
+                GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+                const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+                if (mode) {
+                    int before_fw = 0, before_fh = 0;
+                    glfwGetFramebufferSize(window, &before_fw, &before_fh);
+                    glfwSetWindowMonitor(window, monitor, 0, 0,
+                                         mode->width, mode->height, mode->refreshRate);
+                    for (int i = 0; i < 100; ++i) {
+                        glfwWaitEventsTimeout(0.005);
+                        int fw = 0, fh = 0;
+                        glfwGetFramebufferSize(window, &fw, &fh);
+                        if (fw != before_fw || fh != before_fh) break;
+                    }
                 }
+            }
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(window, &fw, &fh);
+            if (fw > 0 && fh > 0) {
+                cluster.tile_width = fw;
+                cluster.tile_height = fh;
+                cluster.global_width = fw;
+                cluster.global_height = fh;
             }
         }
 
